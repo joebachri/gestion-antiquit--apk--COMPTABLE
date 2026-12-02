@@ -1,24 +1,34 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Download,
+  FileSpreadsheet,
   FileText,
   Printer,
   RotateCcw,
   X,
 } from 'lucide-react';
 import type {
+  CashVoucher,
   Customer,
   InventoryAdjustment,
   Language,
+  PaymentInstrument,
   PosInvoice,
   Product,
+  PurchaseOrder,
   ReportFilters,
   ReportType,
+  ReturnSlip,
   ShopSettings,
   Supplier,
   Warehouse,
 } from '../types';
 import { formatNumber, translations } from '../i18n';
+import { saveOrShareBlob } from '../utils/download';
+import {
+  buildAccountantOperationalExcelBlob,
+  buildAccountantSageCsvBlob,
+} from '../utils/excel';
 import { buildReportSpec, executeReportOutput } from '../utils/printReports';
 
 interface ReportsPrintModalProps {
@@ -34,6 +44,10 @@ interface ReportsPrintModalProps {
   suppliers: Supplier[];
   invoices: PosInvoice[];
   adjustments: InventoryAdjustment[];
+  purchaseOrders?: PurchaseOrder[];
+  cashVouchers?: CashVoucher[];
+  paymentInstruments?: PaymentInstrument[];
+  returnSlips?: ReturnSlip[];
   onClose: () => void;
   onMarkInvoicePrinted?: (invoiceId: string) => Promise<void>;
   onNotify?: (message: string) => void;
@@ -52,6 +66,10 @@ export function ReportsPrintModal({
   suppliers,
   invoices,
   adjustments,
+  purchaseOrders = [],
+  cashVouchers = [],
+  paymentInstruments = [],
+  returnSlips = [],
   onClose,
   onMarkInvoicePrinted,
   onNotify,
@@ -246,6 +264,40 @@ export function ReportsPrintModal({
         } else {
           onNotify(`${t.reportGeneratedToast} ${spec.title}`);
         }
+      }
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleExportAccountant = async (format: 'xlsx' | 'csv') => {
+    if (running) return;
+    setRunning(true);
+    try {
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const exportParams = {
+        storeName,
+        shopSettings,
+        currency,
+        lang,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        invoices,
+        purchaseOrders,
+        cashVouchers,
+        paymentInstruments,
+        returnSlips,
+      };
+      if (format === 'xlsx') {
+        const filename = `export-comptable-${dateStamp}.xlsx`;
+        const blob = buildAccountantOperationalExcelBlob(exportParams);
+        await saveOrShareBlob(blob, filename);
+        onNotify?.(`${t.accountantExportToast} ${filename}`);
+      } else {
+        const filename = `ecritures-comptables-${dateStamp}.csv`;
+        const blob = buildAccountantSageCsvBlob(exportParams);
+        await saveOrShareBlob(blob, filename);
+        onNotify?.(`${t.accountantExportToast} ${filename}`);
       }
     } finally {
       setRunning(false);
@@ -661,6 +713,81 @@ export function ReportsPrintModal({
                   <Download className="h-4 w-4" />
                   <span>{t.reportDownloadPdf}</span>
                 </button>
+              </div>
+
+              {/* Accountant Export Card */}
+              <div className="space-y-3 rounded-2xl border border-[#DCE7E0] bg-[#F7FAF8] p-4 dark:border-[#1E3A2D] dark:bg-[#091611]">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h4 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F16] dark:text-[#F2F9F5]">
+                      <FileSpreadsheet className="h-4 w-4 text-[#115E3B] dark:text-[#34D399]" />
+                      <span>{t.accountantExportTitle}</span>
+                    </h4>
+                    <p className="mt-0.5 text-xs text-[#335947] dark:text-[#9EC0AE]">
+                      {t.accountantExportSubtitle}
+                    </p>
+                  </div>
+                  {(startDate || endDate) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStartDate('');
+                        setEndDate('');
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#115E3B] hover:underline dark:text-[#34D399]"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>{t.purchasesFilterReset}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[#0B1F16] dark:text-[#F2F9F5]">
+                      {t.adjustmentFilterFrom}
+                    </label>
+                    <input
+                      type="date"
+                      value={startDate}
+                      onChange={(e) => setStartDate(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[#0B1F16] dark:text-[#F2F9F5]">
+                      {t.adjustmentFilterTo}
+                    </label>
+                    <input
+                      type="date"
+                      value={endDate}
+                      onChange={(e) => setEndDate(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => void handleExportAccountant('xlsx')}
+                    className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#115E3B]/30 bg-white px-4 text-xs font-semibold text-[#115E3B] hover:bg-[#ECF7F1] disabled:opacity-60 dark:border-[#10B981]/30 dark:bg-[#0F2119] dark:text-[#34D399] dark:hover:bg-[#132B20]"
+                  >
+                    <FileSpreadsheet className="h-4 w-4 shrink-0" />
+                    <span>{t.accountantExportExcel}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => void handleExportAccountant('csv')}
+                    className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#DCE7E0] bg-white px-4 text-xs font-semibold text-[#0B1F16] hover:bg-[#ECF7F1] disabled:opacity-60 dark:border-[#1E3A2D] dark:bg-[#0F2119] dark:text-[#F2F9F5] dark:hover:bg-[#132B20]"
+                  >
+                    <Download className="h-4 w-4 shrink-0" />
+                    <span>{t.accountantExportSageCsv}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>

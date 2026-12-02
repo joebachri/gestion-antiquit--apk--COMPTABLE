@@ -1,7 +1,5 @@
 import { Capacitor } from '@capacitor/core';
 import type {
-  AccountingEntryPayload,
-  AccountingWorkspacePayload,
   AppFullBackupManifest,
   AppUser,
   AppUserPayload,
@@ -31,12 +29,9 @@ import type {
   InventorySummary,
   Language,
   MetaAuthStatus,
-  MoroccanTaxSettings,
   PaymentInstrument,
   PaymentInstrumentPayload,
   PaymentPortfolioSummary,
-  PcgmAccount,
-  PcgmAccountPayload,
   PosInvoice,
   PosSalePayload,
   PosSummary,
@@ -1795,137 +1790,3 @@ export async function clearSecurityEventsApi(): Promise<{ ok: true }> {
   await throwIfHttpError(res, 'SECURITY_CLEAR_EVENTS_FAILED');
   return (await res.json()) as { ok: true };
 }
-
-// --- Moroccan Accounting & Tax Module (PCGM / CGNC & DGI) ---
-
-export async function fetchAccountingWorkspaceApi(sync = true): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch(`/api/accounting/workspace?sync=${sync ? '1' : '0'}`, {
-    cache: 'no-store',
-  });
-  await throwIfHttpError(res, 'Failed to load accounting workspace');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-export async function syncAccountingApi(): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch('/api/accounting/sync', { method: 'POST' });
-  await throwIfHttpError(res, 'Failed to synchronize accounting entries');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-export async function saveTaxSettingsApi(
-  payload: Partial<MoroccanTaxSettings> & {
-    storeName?: string;
-    companyIce?: string;
-    companyIf?: string;
-    companyRc?: string;
-    companyCnss?: string;
-    companyAddress?: string;
-  }
-): Promise<{ workspace: AccountingWorkspacePayload; settings: ShopSettings }> {
-  const res = await apiFetch('/api/accounting/tax-settings', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  await throwIfHttpError(res, 'Failed to save tax settings');
-  return (await res.json()) as { workspace: AccountingWorkspacePayload; settings: ShopSettings };
-}
-
-export async function createPcgmAccountApi(payload: PcgmAccountPayload): Promise<PcgmAccount[]> {
-  const res = await apiFetch('/api/accounting/accounts', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  await throwIfHttpError(res, 'Failed to create PCGM account');
-  const data = (await res.json()) as { accounts: PcgmAccount[] };
-  return data.accounts;
-}
-
-export async function updatePcgmAccountApi(
-  code: string,
-  payload: Partial<PcgmAccountPayload>
-): Promise<PcgmAccount[]> {
-  const res = await apiFetch(`/api/accounting/accounts/${encodeURIComponent(code)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  await throwIfHttpError(res, 'Failed to update PCGM account');
-  const data = (await res.json()) as { accounts: PcgmAccount[] };
-  return data.accounts;
-}
-
-export async function deletePcgmAccountApi(code: string): Promise<PcgmAccount[]> {
-  const res = await apiFetch(`/api/accounting/accounts/${encodeURIComponent(code)}`, {
-    method: 'DELETE',
-  });
-  await throwIfHttpError(res, 'Failed to delete PCGM account');
-  const data = (await res.json()) as { accounts: PcgmAccount[] };
-  return data.accounts;
-}
-
-export async function createAccountingEntryApi(
-  payload: AccountingEntryPayload
-): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch('/api/accounting/entries', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  await throwIfHttpError(res, 'Failed to create accounting entry');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-export async function deleteAccountingEntryApi(id: string): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch(`/api/accounting/entries/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  await throwIfHttpError(res, 'Failed to delete accounting entry');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-export async function lettrageLinesApi(
-  lineIds: string[],
-  action: 'letter' | 'unletter' = 'letter'
-): Promise<{ letterCode?: string; workspace: AccountingWorkspacePayload }> {
-  const res = await apiFetch('/api/accounting/lettrage', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lineIds, action }),
-  });
-  await throwIfHttpError(res, 'Failed to letter lines');
-  const data = (await res.json()) as
-    | { letterCode?: string; workspace?: AccountingWorkspacePayload }
-    | AccountingWorkspacePayload;
-  if ('workspace' in data && data.workspace) {
-    return { letterCode: data.letterCode, workspace: data.workspace };
-  }
-  return { workspace: data as AccountingWorkspacePayload };
-}
-
-export async function declareVatPeriodApi(payload: {
-  year: number;
-  periodicity: 'monthly' | 'quarterly';
-  periodIndex: number;
-  status?: 'draft' | 'filed' | 'paid';
-  postLiquidationOd?: boolean;
-}): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch('/api/accounting/vat/declare', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  await throwIfHttpError(res, 'Failed to save VAT declaration');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-export async function deleteVatDeclarationApi(id: string): Promise<AccountingWorkspacePayload> {
-  const res = await apiFetch(`/api/accounting/vat/declare/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-  await throwIfHttpError(res, 'Failed to delete VAT declaration');
-  return (await res.json()) as AccountingWorkspacePayload;
-}
-
-

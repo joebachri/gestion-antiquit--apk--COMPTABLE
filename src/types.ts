@@ -84,8 +84,6 @@ export interface ShopSettings {
   companyIce?: string;
   companyIf?: string;
   companyCnss?: string;
-  companyPatente?: string;
-  companyLegalForm?: string;
   printerMode?: PrinterMode;
   printerPaper?: PrinterPaperFormat;
   printerName?: string;
@@ -495,9 +493,6 @@ export interface Customer {
   facebookUrl?: string;
   instagramUrl?: string;
   websiteUrl?: string;
-  ice?: string;
-  ifNumber?: string;
-  rcNumber?: string;
   creditEnabled?: boolean;
   creditLimitMad?: number;
   creditAlertThresholdPct?: number;
@@ -532,9 +527,6 @@ export interface CustomerPayload {
   facebookUrl?: string;
   instagramUrl?: string;
   websiteUrl?: string;
-  ice?: string;
-  ifNumber?: string;
-  rcNumber?: string;
   creditEnabled?: boolean;
   creditLimitMad?: number;
   creditAlertThresholdPct?: number;
@@ -638,9 +630,6 @@ export interface Supplier {
   facebookUrl?: string;
   instagramUrl?: string;
   websiteUrl?: string;
-  ice?: string;
-  ifNumber?: string;
-  rcNumber?: string;
   createdAt: string;
   updatedAt: string;
   purchases: SupplierPurchase[];
@@ -663,9 +652,6 @@ export interface SupplierPayload {
   facebookUrl?: string;
   instagramUrl?: string;
   websiteUrl?: string;
-  ice?: string;
-  ifNumber?: string;
-  rcNumber?: string;
 }
 
 export interface SupplierPurchasePayload {
@@ -1097,9 +1083,6 @@ export interface AppFullBackupManifest {
     returnSlips?: number;
     branches?: number;
     users?: number;
-    pcgmAccounts?: number;
-    accountingEntries?: number;
-    taxDeclarations?: number;
   };
 }
 
@@ -1129,7 +1112,6 @@ export type AppSectionKey =
   | 'purchases'
   | 'adjustments'
   | 'warehouses'
-  | 'accounting'
   | 'reports'
   | 'calculator'
   | 'settings';
@@ -1248,10 +1230,6 @@ export interface AppFullBackupPayload {
   returnSlips?: ReturnSlip[];
   branches?: Branch[];
   users?: AppUserBackupRecord[];
-  pcgmAccounts?: PcgmAccount[];
-  accountingEntries?: AccountingEntry[];
-  taxDeclarations?: TaxDeclarationRecord[];
-  taxSettings?: MoroccanTaxSettings;
   settings: ShopSettings;
   rawShopSettings: Array<{ key: string; value: string }>;
   metaConnections?: BackupMetaConnectionRecord[];
@@ -1314,318 +1292,3 @@ export interface SecurityOverview {
   activeSessions: SecurityActiveSession[];
   recentEvents: SecurityEvent[];
 }
-
-// ============================================================================
-// Comptabilité & Fiscalité Marocaine (PCGM / CGNC & DGI)
-// ============================================================================
-
-export type AccountingJournalCode = 'VT' | 'AC' | 'CA' | 'BQ' | 'OD';
-
-export type PcgmNormalBalance = 'debit' | 'credit';
-
-export interface PcgmAccount {
-  code: string;
-  labelFr: string;
-  labelAr: string;
-  classNumber: number; // 1 to 8
-  normalBalance: PcgmNormalBalance;
-  isSystem: boolean;
-  isActive: boolean;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface PcgmAccountPayload {
-  code: string;
-  labelFr: string;
-  labelAr?: string;
-  classNumber?: number;
-  normalBalance?: PcgmNormalBalance;
-  isActive?: boolean;
-}
-
-export interface AccountingEntryLine {
-  id: string;
-  entryId: string;
-  accountCode: string;
-  accountLabel: string;
-  thirdPartyType: '' | 'customer' | 'supplier';
-  thirdPartyId: string;
-  thirdPartyName: string;
-  thirdPartyIce: string;
-  thirdPartyIf: string;
-  debit: number;
-  credit: number;
-  tvaRate: number;
-  tvaAmount: number;
-  letterCode: string;
-  lineOrder: number;
-}
-
-export interface AccountingEntryLineInput {
-  accountCode: string;
-  accountLabel?: string;
-  thirdPartyType?: '' | 'customer' | 'supplier';
-  thirdPartyId?: string;
-  thirdPartyName?: string;
-  thirdPartyIce?: string;
-  thirdPartyIf?: string;
-  debit: number;
-  credit: number;
-  tvaRate?: number;
-  tvaAmount?: number;
-  letterCode?: string;
-}
-
-export interface AccountingEntry {
-  id: string;
-  entryNumber: string;
-  journalCode: AccountingJournalCode;
-  entryDate: string;
-  pieceNumber: string;
-  label: string;
-  sourceType: string;
-  sourceId: string;
-  paymentMethod: string;
-  isManual: boolean;
-  isValidated: boolean;
-  fiscalYear: number;
-  branchId?: string;
-  branchName?: string;
-  createdByUserId?: string;
-  createdByUserName?: string;
-  createdAt: string;
-  updatedAt: string;
-  lines: AccountingEntryLine[];
-}
-
-export interface AccountingEntryPayload {
-  journalCode: AccountingJournalCode;
-  entryDate: string;
-  pieceNumber?: string;
-  label: string;
-  paymentMethod?: string;
-  isValidated?: boolean;
-  lines: AccountingEntryLineInput[];
-}
-
-export type MoroccanLegalForm =
-  | 'SARL'
-  | 'SARL_AU'
-  | 'SA'
-  | 'SNC'
-  | 'PP'
-  | 'AUTO_ENTREPRENEUR';
-
-export type MoroccanVatRegime = 'encaissement' | 'debit';
-export type MoroccanVatPeriodicity = 'monthly' | 'quarterly';
-export type MoroccanCorporateTaxMode = 'is' | 'ir' | 'auto_entrepreneur';
-
-export interface MoroccanTaxSettings {
-  companyLegalForm: MoroccanLegalForm;
-  companyPatente: string;
-  vatRegime: MoroccanVatRegime;
-  vatPeriodicity: MoroccanVatPeriodicity;
-  defaultSalesVatRate: number; // 20, 14, 10, 7, 0
-  vatOnMargin: boolean;
-  includeBlInJournal: boolean;
-  vatProrata: number; // 0-100
-  carriedVatCredit: number;
-  corporateTaxMode: MoroccanCorporateTaxMode;
-  minContributionRate: number; // default 0.25%
-  acomptesPaid: number;
-  rasAmount: number;
-  fiscalYear: number;
-}
-
-export interface VatDeductionRow {
-  pieceNumber: string;
-  invoiceDate: string;
-  paymentDate: string;
-  paymentMethod: string;
-  supplierId: string;
-  supplierName: string;
-  supplierIf: string;
-  supplierIce: string;
-  designation: string;
-  category: 'charges' | 'immob';
-  amountHt: number;
-  vatRate: number;
-  vatAmount: number;
-  deductibleVatAmount: number;
-  amountTtc: number;
-  sourceType: string;
-  sourceId: string;
-}
-
-export interface VatRateBreakdown {
-  rate: number;
-  baseHt: number;
-  vatAmount: number;
-  totalTtc: number;
-}
-
-export interface VatDeclarationReport {
-  periodKey: string;
-  year: number;
-  periodicity: MoroccanVatPeriodicity;
-  periodIndex: number;
-  startDate: string;
-  endDate: string;
-  vatRegime: MoroccanVatRegime;
-  vatProrata: number;
-  collectedByRate: VatRateBreakdown[];
-  totalCollectedHt: number;
-  totalCollectedVat: number;
-  deductibleChargesVat: number;
-  deductibleImmobVat: number;
-  totalDeductibleVat: number;
-  previousCredit: number;
-  vatNetDue: number;
-  creditToCarryForward: number;
-  deductionSchedule: VatDeductionRow[];
-  savedDeclaration?: TaxDeclarationRecord | null;
-}
-
-export interface TaxDeclarationRecord {
-  id: string;
-  periodKey: string;
-  year: number;
-  periodicity: MoroccanVatPeriodicity;
-  periodIndex: number;
-  startDate: string;
-  endDate: string;
-  collectedVat: number;
-  deductibleVat: number;
-  previousCredit: number;
-  vatDue: number;
-  creditReport: number;
-  status: 'draft' | 'filed' | 'paid';
-  filedAt: string;
-  odEntryId: string;
-  payloadJson: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface BalanceRow {
-  accountCode: string;
-  accountLabel: string;
-  accountLabelAr: string;
-  classNumber: number;
-  movementDebit: number;
-  movementCredit: number;
-  closingDebit: number;
-  closingCredit: number;
-}
-
-export interface LedgerEntryView {
-  entryId: string;
-  entryNumber: string;
-  entryDate: string;
-  journalCode: AccountingJournalCode;
-  pieceNumber: string;
-  entryLabel: string;
-  lineId: string;
-  thirdPartyName: string;
-  debit: number;
-  credit: number;
-  runningBalance: number;
-  letterCode: string;
-  isManual: boolean;
-}
-
-export interface LedgerAccountGroup {
-  accountCode: string;
-  accountLabel: string;
-  accountLabelAr: string;
-  classNumber: number;
-  totalDebit: number;
-  totalCredit: number;
-  closingBalance: number;
-  entries: LedgerEntryView[];
-}
-
-export interface CpcSectionLine {
-  code: string;
-  labelFr: string;
-  labelAr: string;
-  amount: number;
-}
-
-export interface CpcSummary {
-  operatingProducts: CpcSectionLine[];
-  totalOperatingProducts: number;
-  operatingCharges: CpcSectionLine[];
-  totalOperatingCharges: number;
-  operatingResult: number;
-  financialProducts: number;
-  financialCharges: number;
-  financialResult: number;
-  currentResult: number;
-  nonCurrentProducts: number;
-  nonCurrentCharges: number;
-  nonCurrentResult: number;
-  resultBeforeTax: number;
-  incomeTaxExpense: number;
-  netResult: number;
-}
-
-export interface BilanLine {
-  code: string;
-  labelFr: string;
-  labelAr: string;
-  amount: number;
-}
-
-export interface BilanSummary {
-  actifImmobilise: BilanLine[];
-  totalActifImmobilise: number;
-  actifCirculant: BilanLine[];
-  totalActifCirculant: number;
-  tresorerieActif: BilanLine[];
-  totalTresorerieActif: number;
-  totalActif: number;
-  financementPermanent: BilanLine[];
-  totalFinancementPermanent: number;
-  passifCirculant: BilanLine[];
-  totalPassifCirculant: number;
-  tresoreriePassif: BilanLine[];
-  totalTresoreriePassif: number;
-  totalPassif: number;
-  isBalanced: boolean;
-}
-
-export interface CorporateTaxSummary {
-  mode: MoroccanCorporateTaxMode;
-  fiscalYear: number;
-  turnoverHt: number;
-  accountingProfit: number;
-  estimatedIsOrIr: number;
-  effectiveRateLabel: string;
-  minContributionBase: number;
-  minContributionAmount: number;
-  taxDueBeforeCredits: number;
-  acomptesPaid: number;
-  rasAmount: number;
-  netBalanceDue: number;
-  excessCredit: number;
-  quarterlyInstallment: number;
-}
-
-export interface LegalMentionsCheck {
-  complete: boolean;
-  missingFields: Array<'storeName' | 'companyIce' | 'companyIf' | 'companyRc' | 'companyPatente' | 'companyCnss' | 'companyAddress'>;
-}
-
-export interface AccountingWorkspacePayload {
-  accounts: PcgmAccount[];
-  entries: AccountingEntry[];
-  taxSettings: MoroccanTaxSettings;
-  declarations: TaxDeclarationRecord[];
-  legalMentions: LegalMentionsCheck;
-  lastSyncedAt: string;
-  unbilledBlCount: number;
-  suppliersCountMissingTaxId: number;
-}
-

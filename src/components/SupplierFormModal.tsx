@@ -52,9 +52,6 @@ export function SupplierFormModal({
   const [instagramUrl, setInstagramUrl] = useState('');
   const [websiteUrl, setWebsiteUrl] = useState('');
   const [category, setCategory] = useState<SupplierCategory>('artisan');
-  const [ice, setIce] = useState('');
-  const [ifNumber, setIfNumber] = useState('');
-  const [rcNumber, setRcNumber] = useState('');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -71,9 +68,6 @@ export function SupplierFormModal({
       setInstagramUrl(editingSupplier.instagramUrl || '');
       setWebsiteUrl(editingSupplier.websiteUrl || '');
       setCategory(editingSupplier.category || 'artisan');
-      setIce(editingSupplier.ice || '');
-      setIfNumber(editingSupplier.ifNumber || '');
-      setRcNumber(editingSupplier.rcNumber || '');
       setNotes(editingSupplier.notes);
     } else {
       setName('');
@@ -84,9 +78,6 @@ export function SupplierFormModal({
       setInstagramUrl('');
       setWebsiteUrl('');
       setCategory('artisan');
-      setIce('');
-      setIfNumber('');
-      setRcNumber('');
       setNotes('');
     }
   }, [isOpen, editingSupplier]);
@@ -113,9 +104,6 @@ export function SupplierFormModal({
           facebookUrl: facebookUrl.trim(),
           instagramUrl: instagramUrl.trim(),
           websiteUrl: websiteUrl.trim(),
-          ice: ice.trim(),
-          ifNumber: ifNumber.trim(),
-          rcNumber: rcNumber.trim(),
         },
         editingSupplier?.id
       );
@@ -273,54 +261,6 @@ export function SupplierFormModal({
               placeholder={t.customerAddressPlaceholder}
               className="min-h-[44px] w-full rounded-xl border border-[#DCE7E0] bg-[#F7FAF8] px-3.5 text-sm text-[#0B1F16] placeholder:text-[#6B8A79] focus:border-[#115E3B] focus:bg-white focus:outline-none dark:border-[#1E3A2D] dark:bg-[#091611] dark:text-[#F2F9F5] dark:placeholder:text-[#8FB39E] dark:focus:border-[#10B981] dark:focus:bg-[#0D1E16]"
             />
-          </div>
-
-          {/* Moroccan Fiscal IDs (ICE / IF / RC) */}
-          <div className="space-y-2.5 rounded-2xl border border-[#DCE7E0] bg-[#F7FAF8]/70 p-3.5 dark:border-[#1E3A2D] dark:bg-[#091611]/70">
-            <p className="text-xs font-bold text-[#0B1F16] dark:text-[#F2F9F5]">
-              {t.taxIdSectionLabel}
-            </p>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-[#335947] dark:text-[#9EC0AE]">
-                  {t.taxIdIceLabel}
-                </label>
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={ice}
-                  onChange={(e) => setIce(e.target.value)}
-                  placeholder="001234567000089"
-                  className="font-mono-code min-h-[40px] w-full rounded-xl border border-[#DCE7E0] bg-white px-3 text-xs text-[#0B1F16] placeholder:text-[#6B8A79] focus:border-[#115E3B] focus:outline-none dark:border-[#1E3A2D] dark:bg-[#0F2119] dark:text-[#F2F9F5] dark:placeholder:text-[#8FB39E]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-[#335947] dark:text-[#9EC0AE]">
-                  {t.taxIdIfLabel}
-                </label>
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={ifNumber}
-                  onChange={(e) => setIfNumber(e.target.value)}
-                  placeholder="12345678"
-                  className="font-mono-code min-h-[40px] w-full rounded-xl border border-[#DCE7E0] bg-white px-3 text-xs text-[#0B1F16] placeholder:text-[#6B8A79] focus:border-[#115E3B] focus:outline-none dark:border-[#1E3A2D] dark:bg-[#0F2119] dark:text-[#F2F9F5] dark:placeholder:text-[#8FB39E]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[11px] font-semibold text-[#335947] dark:text-[#9EC0AE]">
-                  {t.taxIdRcLabel}
-                </label>
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={rcNumber}
-                  onChange={(e) => setRcNumber(e.target.value)}
-                  placeholder="RC Marrakech"
-                  className="font-mono-code min-h-[40px] w-full rounded-xl border border-[#DCE7E0] bg-white px-3 text-xs text-[#0B1F16] placeholder:text-[#6B8A79] focus:border-[#115E3B] focus:outline-none dark:border-[#1E3A2D] dark:bg-[#0F2119] dark:text-[#F2F9F5] dark:placeholder:text-[#8FB39E]"
-                />
-              </div>
-            </div>
           </div>
 
           {/* Social Media & Website */}

@@ -1,12 +1,17 @@
 import * as XLSX from 'xlsx';
 import type {
+  CashVoucher,
   Customer,
   InventoryAdjustment,
   InventorySummary,
   Language,
+  PaymentInstrument,
   PosInvoice,
   Product,
   ProductPayload,
+  PurchaseOrder,
+  ReturnSlip,
+  ShopSettings,
   Supplier,
 } from '../types';
 import { convertFromMad, convertToMad } from './currency';
@@ -1913,4 +1918,584 @@ export function buildInventoryAdjustmentsExcelBlob(
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
 }
+
+export interface AccountantExportParams {
+  storeName: string;
+  shopSettings?: Partial<ShopSettings>;
+  currency: string;
+  lang: Language;
+  startDate?: string;
+  endDate?: string;
+  invoices: PosInvoice[];
+  purchaseOrders: PurchaseOrder[];
+  cashVouchers: CashVoucher[];
+  paymentInstruments: PaymentInstrument[];
+  returnSlips: ReturnSlip[];
+}
+
+function isWithinDateRange(rawDate: string | undefined, startDate?: string, endDate?: string): boolean {
+  const iso = (rawDate || '').slice(0, 10);
+  if (!iso) return !startDate && !endDate;
+  if (startDate && iso < startDate) return false;
+  if (endDate && iso > endDate) return false;
+  return true;
+}
+
+function round2(value: number): number {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function toDisplayMoney(amountMad: number, currency: string): number {
+  return round2(convertFromMad(Number(amountMad) || 0, currency));
+}
+
+function formatDateFrDmy(isoDate: string): string {
+  const clean = (isoDate || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    const [y, m, d] = clean.split('-');
+    return `${d}/${m}/${y}`;
+  }
+  return clean;
+}
+
+function paymentAccountForMethod(method: string): string {
+  if (method === 'cash') return '5161';
+  if (method === 'transfer' || method === 'card') return '5141';
+  if (method === 'check') return '5111';
+  if (method === 'bill_of_exchange') return '3425';
+  return '3421';
+}
+
+function paymentMethodLabelFr(method: string): string {
+  if (method === 'cash') return 'Espèces';
+  if (method === 'transfer') return 'Virement';
+  if (method === 'check') return 'Chèque';
+  if (method === 'bill_of_exchange') return 'Effet / Traite';
+  if (method === 'card') return 'Carte bancaire';
+  if (method === 'credit') return 'Crédit';
+  if (method === 'mixed') return 'Mixte';
+  return 'Autre';
+}
+
+function cashCategoryAccount(category: string, direction: 'in' | 'out'): string {
+  if (category === 'electricity') return '61251';
+  if (category === 'phone') return '6145';
+  if (category === 'rent') return '6131';
+  if (category === 'transport') return '6142';
+  if (category === 'supplier') return '4411';
+  if (category === 'return' || category === 'avoir') return '7119';
+  return direction === 'in' ? '7585' : '6125';
+}
+
+function sanitizeCsvField(value: string | number): string {
+  const raw = String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (raw.includes(';') || raw.includes('"')) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+export function buildAccountantOperationalExcelBlob(params: AccountantExportParams): Blob {
+  const {
+    storeName,
+    shopSettings,
+    currency,
+    lang,
+    startDate,
+    endDate,
+    invoices,
+    purchaseOrders,
+    cashVouchers,
+    paymentInstruments,
+    returnSlips,
+  } = params;
+  const isAr = lang === 'ar';
+
+  const filteredInvoices = invoices.filter((inv) =>
+    isWithinDateRange(inv.saleDate || inv.createdAt, startDate, endDate)
+  );
+  const filteredPurchases = purchaseOrders.filter((po) =>
+    isWithinDateRange(po.orderDate || po.createdAt, startDate, endDate)
+  );
+  const filteredVouchers = cashVouchers.filter((v) =>
+    isWithinDateRange(v.voucherDate || v.createdAt, startDate, endDate)
+  );
+  const filteredInstruments = paymentInstruments.filter((inst) =>
+    isWithinDateRange(inst.receiptDate || inst.dueDate || inst.createdAt, startDate, endDate)
+  );
+  const filteredReturns = returnSlips.filter((ret) =>
+    isWithinDateRange(ret.returnDate || ret.createdAt, startDate, endDate)
+  );
+
+  const totalSalesMad = filteredInvoices.reduce((s, inv) => s + (Number(inv.totalPrice) || 0), 0);
+  const totalPurchasesHtMad = filteredPurchases.reduce((s, po) => s + (Number(po.totalHt) || 0), 0);
+  const totalPurchasesTvaMad = filteredPurchases.reduce((s, po) => s + (Number(po.tvaAmount) || 0), 0);
+  const totalPurchasesTtcMad = filteredPurchases.reduce((s, po) => s + (Number(po.totalTtc) || 0), 0);
+  const totalCashInMad = filteredVouchers
+    .filter((v) => v.direction === 'in')
+    .reduce((s, v) => s + (Number(v.totalAmount) || 0), 0);
+  const totalCashOutMad = filteredVouchers
+    .filter((v) => v.direction === 'out')
+    .reduce((s, v) => s + (Number(v.totalAmount) || 0), 0);
+  const totalPortfolioMad = filteredInstruments
+    .filter((i) => i.status !== 'cancelled')
+    .reduce((s, i) => s + (Number(i.amount) || 0), 0);
+  const totalReturnsMad = filteredReturns.reduce((s, r) => s + (Number(r.totalAmount) || 0), 0);
+
+  const periodLabel =
+    startDate || endDate
+      ? `${startDate || '...'} -> ${endDate || '...'}`
+      : isAr
+      ? 'جميع الفترات'
+      : 'Toutes dates';
+
+  const workbook = XLSX.utils.book_new();
+  if (isAr) {
+    workbook.Workbook = { Views: [{ RTL: true }] };
+  }
+
+  // 1. Synthèse
+  const summaryRows: Array<Array<string | number>> = [
+    [isAr ? 'ملخص التصدير للمحاسب' : 'SYNTHÈSE EXPORT COMPTABLE', ''],
+    [isAr ? 'المتجر' : 'Boutique / Société', storeName || shopSettings?.storeName || '-'],
+    ['ICE', shopSettings?.companyIce || '-'],
+    ['IF', shopSettings?.companyIf || '-'],
+    ['RC', shopSettings?.companyRc || '-'],
+    ['CNSS', shopSettings?.companyCnss || '-'],
+    [isAr ? 'الفترة' : 'Période', periodLabel],
+    [isAr ? 'العملة' : 'Devise', currency],
+    ['', ''],
+    [isAr ? 'المؤشر' : 'Indicateur', isAr ? `القيمة (${currency})` : `Montant (${currency})`],
+    [
+      isAr ? `إجمالي المبيعات (${filteredInvoices.length})` : `Ventes / Factures & BL (${filteredInvoices.length})`,
+      toDisplayMoney(totalSalesMad, currency),
+    ],
+    [
+      isAr ? `المشتريات بدون ضريبة (${filteredPurchases.length})` : `Achats BC HT (${filteredPurchases.length})`,
+      toDisplayMoney(totalPurchasesHtMad, currency),
+    ],
+    [
+      isAr ? 'ضريبة المشتريات القابلة للاسترجاع' : 'TVA sur Achats BC',
+      toDisplayMoney(totalPurchasesTvaMad, currency),
+    ],
+    [
+      isAr ? 'إجمالي المشتريات شامل الضريبة' : 'Achats BC TTC',
+      toDisplayMoney(totalPurchasesTtcMad, currency),
+    ],
+    [isAr ? 'مداخيل الصندوق (BCSS)' : 'Entrées Caisse (BCSS)', toDisplayMoney(totalCashInMad, currency)],
+    [isAr ? 'مصاريف الصندوق (BCSS)' : 'Sorties Caisse (BCSS)', toDisplayMoney(totalCashOutMad, currency)],
+    [
+      isAr ? `محفظة الشيكات والكمبيالات (${filteredInstruments.length})` : `Portefeuille Chèques/Effets (${filteredInstruments.length})`,
+      toDisplayMoney(totalPortfolioMad, currency),
+    ],
+    [
+      isAr ? `الإشعارات الدائنة والمرتجعات (${filteredReturns.length})` : `Avoirs & Retours (${filteredReturns.length})`,
+      toDisplayMoney(totalReturnsMad, currency),
+    ],
+  ];
+  const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+  summarySheet['!cols'] = [{ wch: 36 }, { wch: 24 }];
+  XLSX.utils.book_append_sheet(workbook, summarySheet, 'Synthese');
+
+  // 2. Ventes
+  const salesRows: Array<Array<string | number>> = [
+    [
+      'Date',
+      'N° Pièce',
+      'Type',
+      'N° BL',
+      'Client',
+      'Téléphone',
+      'Articles',
+      'Mode de règlement',
+      `Montant TTC (${currency})`,
+      `Coût Achat (${currency})`,
+      'Notes',
+    ],
+  ];
+  for (const inv of filteredInvoices) {
+    const lineSummary =
+      inv.items && inv.items.length > 0
+        ? inv.items.map((it) => `${it.productName} x${it.quantity}`).join(' | ')
+        : `${inv.productName} x${inv.quantity}`;
+    const costMad =
+      inv.items && inv.items.length > 0
+        ? inv.items.reduce((s, it) => s + (Number(it.purchasePrice) || 0) * (Number(it.quantity) || 0), 0)
+        : (Number(inv.purchasePrice) || 0) * (Number(inv.quantity) || 0);
+    salesRows.push([
+      (inv.saleDate || inv.createdAt || '').slice(0, 10),
+      inv.invoiceNumber,
+      inv.documentType === 'facture' ? 'Facture' : 'BL',
+      inv.blNumber || '',
+      inv.customerName || 'Client comptoir',
+      inv.customerPhone || '',
+      lineSummary,
+      paymentMethodLabelFr(inv.paymentMethod),
+      toDisplayMoney(inv.totalPrice, currency),
+      toDisplayMoney(costMad, currency),
+      inv.notes || '',
+    ]);
+  }
+  const salesSheet = XLSX.utils.aoa_to_sheet(salesRows);
+  salesSheet['!cols'] = [
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 10 },
+    { wch: 14 },
+    { wch: 24 },
+    { wch: 15 },
+    { wch: 34 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, salesSheet, 'Ventes');
+
+  // 3. Achats
+  const purchaseRows: Array<Array<string | number>> = [
+    [
+      'Date',
+      'N° BC',
+      'Fournisseur',
+      'N° Devis',
+      'Mode de règlement',
+      `Total HT (${currency})`,
+      'Taux TVA (%)',
+      `Montant TVA (${currency})`,
+      `Frais / Port (${currency})`,
+      `Total TTC (${currency})`,
+      'Notes',
+    ],
+  ];
+  for (const po of filteredPurchases) {
+    purchaseRows.push([
+      (po.orderDate || po.createdAt || '').slice(0, 10),
+      po.bcNumber,
+      po.supplierName,
+      po.devisNumber || '',
+      paymentMethodLabelFr(po.paymentMethod),
+      toDisplayMoney(po.totalHt, currency),
+      Number(po.tvaRate) || 0,
+      toDisplayMoney(po.tvaAmount, currency),
+      toDisplayMoney((Number(po.shippingHandling) || 0) + (Number(po.otherAmount) || 0) + (Number(po.taxExtra) || 0), currency),
+      toDisplayMoney(po.totalTtc, currency),
+      po.notes || '',
+    ]);
+  }
+  const purchaseSheet = XLSX.utils.aoa_to_sheet(purchaseRows);
+  purchaseSheet['!cols'] = [
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 24 },
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 15 },
+    { wch: 12 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, purchaseSheet, 'Achats');
+
+  // 4. Caisse BCSS
+  const voucherRows: Array<Array<string | number>> = [
+    [
+      'Date',
+      'N° BCSS',
+      'Sens',
+      'Catégorie',
+      'Détail opérations',
+      `Montant (${currency})`,
+      'Notes',
+    ],
+  ];
+  for (const v of filteredVouchers) {
+    const itemsText = (v.items || [])
+      .map((it) => `${it.designation}${it.quantity > 1 ? ` x${it.quantity}` : ''}`)
+      .join(' | ');
+    voucherRows.push([
+      (v.voucherDate || v.createdAt || '').slice(0, 10),
+      v.bcssNumber,
+      v.direction === 'in' ? 'Entrée' : 'Sortie',
+      v.category,
+      itemsText,
+      toDisplayMoney(v.totalAmount, currency),
+      v.notes || '',
+    ]);
+  }
+  const voucherSheet = XLSX.utils.aoa_to_sheet(voucherRows);
+  voucherSheet['!cols'] = [
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 10 },
+    { wch: 14 },
+    { wch: 36 },
+    { wch: 16 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, voucherSheet, 'Caisse_BCSS');
+
+  // 5. Portefeuille Chèques / Effets
+  const portfolioRows: Array<Array<string | number>> = [
+    [
+      'Date réception',
+      'Échéance',
+      'Type',
+      'N° Pièce',
+      'Banque',
+      'Émetteur / Client',
+      'N° Facture / BL',
+      'Statut',
+      `Montant (${currency})`,
+      'Notes',
+    ],
+  ];
+  for (const inst of filteredInstruments) {
+    portfolioRows.push([
+      (inst.receiptDate || '').slice(0, 10),
+      (inst.dueDate || '').slice(0, 10),
+      inst.instrumentType === 'bill_of_exchange'
+        ? 'Effet / Traite'
+        : inst.instrumentType === 'card'
+        ? 'Carte'
+        : 'Chèque',
+      inst.instrumentNumber,
+      inst.bankName,
+      inst.customerName || inst.holderName,
+      inst.invoiceNumber || inst.blNumber || '',
+      inst.status,
+      toDisplayMoney(inst.amount, currency),
+      inst.notes || '',
+    ]);
+  }
+  const portfolioSheet = XLSX.utils.aoa_to_sheet(portfolioRows);
+  portfolioSheet['!cols'] = [
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, portfolioSheet, 'Portefeuille');
+
+  // 6. Avoirs & Retours
+  const returnsRows: Array<Array<string | number>> = [
+    [
+      'Date',
+      'N° Retour / Avoir',
+      'Type',
+      'Document source',
+      'Client',
+      'Articles retournés',
+      `Montant (${currency})`,
+      'Notes',
+    ],
+  ];
+  for (const ret of filteredReturns) {
+    const itemsText = (ret.items || [])
+      .map((it) => `${it.productName} x${it.quantity}`)
+      .join(' | ');
+    returnsRows.push([
+      (ret.returnDate || ret.createdAt || '').slice(0, 10),
+      ret.returnNumber,
+      ret.returnType,
+      ret.sourceDocumentNumber || '',
+      ret.customerName || '',
+      itemsText,
+      toDisplayMoney(ret.totalAmount, currency),
+      ret.notes || '',
+    ]);
+  }
+  const returnsSheet = XLSX.utils.aoa_to_sheet(returnsRows);
+  returnsSheet['!cols'] = [
+    { wch: 12 },
+    { wch: 18 },
+    { wch: 14 },
+    { wch: 18 },
+    { wch: 24 },
+    { wch: 34 },
+    { wch: 16 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, returnsSheet, 'Avoirs_Retours');
+
+  const out = XLSX.write(workbook, {
+    bookType: 'xlsx',
+    type: 'array',
+    compression: true,
+  }) as ArrayBuffer;
+
+  return new Blob([out], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+}
+
+export function buildAccountantSageCsvBlob(params: AccountantExportParams): Blob {
+  const {
+    currency,
+    startDate,
+    endDate,
+    invoices,
+    purchaseOrders,
+    cashVouchers,
+    paymentInstruments,
+    returnSlips,
+  } = params;
+
+  const lines: string[] = [
+    'Journal;Date;N° Pièce;Compte PCGM;Tiers;Libellé;Débit;Crédit',
+  ];
+
+  const pushRow = (
+    journal: string,
+    isoDate: string,
+    piece: string,
+    account: string,
+    tiers: string,
+    label: string,
+    debitMad: number,
+    creditMad: number
+  ) => {
+    const d = toDisplayMoney(debitMad, currency);
+    const c = toDisplayMoney(creditMad, currency);
+    if (d <= 0 && c <= 0) return;
+    lines.push(
+      [
+        journal,
+        formatDateFrDmy(isoDate),
+        piece,
+        account,
+        tiers,
+        label,
+        d.toFixed(2),
+        c.toFixed(2),
+      ]
+        .map(sanitizeCsvField)
+        .join(';')
+    );
+  };
+
+  // 1. Ventes (Journal VT)
+  for (const inv of invoices) {
+    const dateIso = (inv.saleDate || inv.createdAt || '').slice(0, 10);
+    if (!isWithinDateRange(dateIso, startDate, endDate)) continue;
+    const total = Number(inv.totalPrice) || 0;
+    if (total <= 0) continue;
+    const tiers = inv.customerName || 'Client comptoir';
+    const label = `${inv.documentType === 'facture' ? 'Facture' : 'BL'} ${inv.invoiceNumber} - ${tiers}`;
+
+    const splits =
+      inv.paymentBreakdown && inv.paymentBreakdown.length > 0
+        ? inv.paymentBreakdown.filter((sp) => (Number(sp.amount) || 0) > 0)
+        : [];
+    if (splits.length > 0) {
+      let splitSum = 0;
+      for (const sp of splits) {
+        const amt = Number(sp.amount) || 0;
+        splitSum += amt;
+        pushRow('VT', dateIso, inv.invoiceNumber, paymentAccountForMethod(sp.method), tiers, label, amt, 0);
+      }
+      if (total - splitSum > 0.01) {
+        pushRow('VT', dateIso, inv.invoiceNumber, paymentAccountForMethod(inv.paymentMethod), tiers, label, total - splitSum, 0);
+      }
+    } else {
+      pushRow('VT', dateIso, inv.invoiceNumber, paymentAccountForMethod(inv.paymentMethod), tiers, label, total, 0);
+    }
+    pushRow('VT', dateIso, inv.invoiceNumber, '7111', tiers, label, 0, total);
+  }
+
+  // 2. Avoirs & Retours (Journal VT)
+  for (const ret of returnSlips) {
+    const dateIso = (ret.returnDate || ret.createdAt || '').slice(0, 10);
+    if (!isWithinDateRange(dateIso, startDate, endDate)) continue;
+    const total = Number(ret.totalAmount) || 0;
+    if (total <= 0) continue;
+    const tiers = ret.customerName || 'Client comptoir';
+    const label = `Avoir / Retour ${ret.returnNumber}${ret.sourceDocumentNumber ? ` (${ret.sourceDocumentNumber})` : ''}`;
+    pushRow('VT', dateIso, ret.returnNumber, '7119', tiers, label, total, 0);
+    pushRow('VT', dateIso, ret.returnNumber, '3421', tiers, label, 0, total);
+  }
+
+  // 3. Achats (Journal AC + règlement éventuel CA/BQ)
+  for (const po of purchaseOrders) {
+    const dateIso = (po.orderDate || po.createdAt || '').slice(0, 10);
+    if (!isWithinDateRange(dateIso, startDate, endDate)) continue;
+    const ttc = Number(po.totalTtc) || 0;
+    const tva = Number(po.tvaAmount) || 0;
+    const baseHt = Math.max(0, ttc - tva);
+    if (ttc <= 0) continue;
+    const tiers = po.supplierName || 'Fournisseur';
+    const label = `Achat ${po.bcNumber} - ${tiers}`;
+    if (baseHt > 0) {
+      pushRow('AC', dateIso, po.bcNumber, '6111', tiers, label, baseHt, 0);
+    }
+    if (tva > 0) {
+      pushRow('AC', dateIso, po.bcNumber, '34552', tiers, `TVA récupérable ${po.bcNumber}`, tva, 0);
+    }
+    pushRow('AC', dateIso, po.bcNumber, '4411', tiers, label, 0, ttc);
+
+    if (po.paymentMethod && po.paymentMethod !== 'credit') {
+      const settleJournal = po.paymentMethod === 'cash' ? 'CA' : 'BQ';
+      const settleAccount =
+        po.paymentMethod === 'cash'
+          ? '5161'
+          : po.paymentMethod === 'bill_of_exchange'
+          ? '4415'
+          : '5141';
+      const settleLabel = `Règlement ${po.bcNumber} (${paymentMethodLabelFr(po.paymentMethod)})`;
+      pushRow(settleJournal, dateIso, po.bcNumber, '4411', tiers, settleLabel, ttc, 0);
+      pushRow(settleJournal, dateIso, po.bcNumber, settleAccount, tiers, settleLabel, 0, ttc);
+    }
+  }
+
+  // 4. Opérations de Caisse BCSS (Journal CA)
+  for (const v of cashVouchers) {
+    const dateIso = (v.voucherDate || v.createdAt || '').slice(0, 10);
+    if (!isWithinDateRange(dateIso, startDate, endDate)) continue;
+    const amt = Number(v.totalAmount) || 0;
+    if (amt <= 0) continue;
+    const detail = (v.items || []).map((it) => it.designation).filter(Boolean).join(', ');
+    const label = `Caisse ${v.bcssNumber}${detail ? ` - ${detail}` : ''}`;
+    const counterAccount = cashCategoryAccount(v.category, v.direction);
+    if (v.direction === 'in') {
+      pushRow('CA', dateIso, v.bcssNumber, '5161', '', label, amt, 0);
+      pushRow('CA', dateIso, v.bcssNumber, counterAccount, '', label, 0, amt);
+    } else {
+      pushRow('CA', dateIso, v.bcssNumber, counterAccount, '', label, amt, 0);
+      pushRow('CA', dateIso, v.bcssNumber, '5161', '', label, 0, amt);
+    }
+  }
+
+  // 5. Mouvements Portefeuille encaissés ou impayés (Journal BQ / OD)
+  for (const inst of paymentInstruments) {
+    const dateIso = (inst.dueDate || inst.receiptDate || inst.createdAt || '').slice(0, 10);
+    if (!isWithinDateRange(dateIso, startDate, endDate)) continue;
+    const amt = Number(inst.amount) || 0;
+    if (amt <= 0) continue;
+    if (inst.status !== 'collected' && inst.status !== 'bounced') continue;
+    const sourceAccount = inst.instrumentType === 'bill_of_exchange' ? '3425' : '5111';
+    const tiers = inst.customerName || inst.holderName || '';
+    if (inst.status === 'collected') {
+      const label = `Encaissement ${inst.instrumentNumber} (${inst.bankName})`;
+      pushRow('BQ', dateIso, inst.instrumentNumber, '5141', tiers, label, amt, 0);
+      pushRow('BQ', dateIso, inst.instrumentNumber, sourceAccount, tiers, label, 0, amt);
+    } else {
+      const label = `Impayé ${inst.instrumentNumber} (${inst.bankName})`;
+      pushRow('OD', dateIso, inst.instrumentNumber, '3424', tiers, label, amt, 0);
+      pushRow('OD', dateIso, inst.instrumentNumber, sourceAccount, tiers, label, 0, amt);
+    }
+  }
+
+  return new Blob(['\uFEFF' + lines.join('\r\n')], {
+    type: 'text/csv;charset=utf-8;',
+  });
+}
+
 
