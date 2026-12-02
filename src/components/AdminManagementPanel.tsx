@@ -78,6 +78,7 @@ const SECTION_LABEL_KEYS: Record<AppSectionKey, keyof (typeof translations)['fr'
   reports: 'permSecReports',
   calculator: 'permSecCalculator',
   settings: 'permSecSettings',
+  accounting: 'permSecAccounting',
 };
 
 type ActionRightKey = Exclude<keyof UserPermissions, 'visibleSections'>;

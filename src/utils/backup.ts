@@ -89,6 +89,9 @@ export function createBackupManifest(
       returnSlips: (data.returnSlips || []).length,
       branches: (data.branches || []).length,
       users: (data.users || []).length,
+      pcgmAccounts: (data.pcgmAccounts || []).length,
+      accountingEntries: (data.accountingEntries || []).length,
+      taxDeclarations: (data.taxDeclarations || []).length,
     },
   };
 }
@@ -166,6 +169,19 @@ export function buildBackupZip(payload: AppFullBackupPayload): JSZip {
   );
   zip.file('data/clients.json', JSON.stringify({ customers: payload.customers }, null, 2));
   zip.file('data/fournisseurs.json', JSON.stringify({ suppliers: payload.suppliers }, null, 2));
+  zip.file(
+    'data/comptabilite.json',
+    JSON.stringify(
+      {
+        pcgmAccounts: payload.pcgmAccounts || [],
+        accountingEntries: payload.accountingEntries || [],
+        taxDeclarations: payload.taxDeclarations || [],
+        taxSettings: payload.taxSettings || null,
+      },
+      null,
+      2
+    )
+  );
   zip.file(
     'data/portefeuille.json',
     JSON.stringify(

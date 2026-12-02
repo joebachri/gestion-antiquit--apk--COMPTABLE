@@ -2,6 +2,7 @@ import {
   ArrowRightLeft,
   Banknote,
   Calculator,
+  Landmark,
   Package,
   PlusSquare,
   Printer,
@@ -35,6 +36,7 @@ interface LauncherHomeProps {
   onOpenCustomers: () => void;
   onOpenSuppliers: () => void;
   onOpenPurchases?: () => void;
+  onOpenAccounting?: () => void;
   onOpenAdjustments: () => void;
   onOpenReports: () => void;
   onOpenCalculator: () => void;
@@ -70,6 +72,7 @@ export function LauncherHome({
   onOpenCustomers,
   onOpenSuppliers,
   onOpenPurchases,
+  onOpenAccounting,
   onOpenAdjustments,
   onOpenReports,
   onOpenCalculator,
@@ -170,6 +173,20 @@ export function LauncherHome({
             toneClass:
               'border-[#115E3B]/25 bg-[#ECF7F1] text-[#115E3B] dark:border-[#10B981]/30 dark:bg-[#132B20] dark:text-[#34D399]',
             onClick: onOpenPurchases,
+          },
+        ]
+      : []),
+    ...(onOpenAccounting
+      ? [
+          {
+            id: 'accounting',
+            sectionKey: 'accounting' as AppSectionKey,
+            label: t.accountingNavLabel,
+            subtitle: t.accountingSubtitle,
+            icon: Landmark,
+            toneClass:
+              'border-[#0F766E]/25 bg-[#CCFBF1] text-[#0F766E] dark:border-[#2DD4BF]/30 dark:bg-[#0D2927] dark:text-[#5EEAD4]',
+            onClick: onOpenAccounting,
           },
         ]
       : []),

@@ -10,19 +10,33 @@ import Database from 'better-sqlite3';
 import * as XLSX from 'xlsx';
 import { localizeProduct, populateBilingualProductFields } from './src/utils/productTranslation.ts';
 import type {
+  AccountingEntry,
+  AccountingEntryLine,
+  AccountingJournalCode,
   AppFullBackupPayload,
   AppUserBackupRecord,
   Branch,
+  MoroccanTaxSettings,
+  PcgmAccount,
   SecurityActiveSession,
   SecurityEvent,
   SecurityLockoutEntry,
   SecurityOverview,
   SecurityPolicy,
   SecuritySeverity,
+  TaxDeclarationRecord,
   UserGender,
   UserPermissions,
 } from './src/types.ts';
 import { createFullPermissions, normalizeUserPermissions } from './src/utils/permissions.ts';
+import {
+  DEFAULT_PCGM_ACCOUNTS,
+  checkMoroccanLegalMentions,
+  computeVatDeclarationReport,
+  getDefaultTaxSettings,
+  normalizeTaxSettings,
+  roundMad,
+} from './src/utils/moroccanAccounting.ts';
 import {
   extractSeqFromMonthlyNumber,
   generateMonthlyDocNumber,
@@ -374,6 +388,9 @@ interface SupplierRow {
   facebook_url: string;
   instagram_url: string;
   website_url: string;
+  ice?: string;
+  if_number?: string;
+  rc_number?: string;
   created_at: string;
   updated_at: string;
 }
@@ -980,7 +997,105 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS pcgm_accounts (
+    code TEXT PRIMARY KEY,
+    label_fr TEXT NOT NULL,
+    label_ar TEXT NOT NULL DEFAULT '',
+    class_number INTEGER NOT NULL DEFAULT 1,
+    normal_balance TEXT NOT NULL DEFAULT 'debit',
+    is_system INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS accounting_entries (
+    id TEXT PRIMARY KEY,
+    entry_number TEXT UNIQUE NOT NULL,
+    journal_code TEXT NOT NULL DEFAULT 'OD',
+    entry_date TEXT NOT NULL,
+    piece_number TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'manual',
+    source_id TEXT NOT NULL DEFAULT '',
+    source_hash TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT '',
+    is_manual INTEGER NOT NULL DEFAULT 0,
+    is_validated INTEGER NOT NULL DEFAULT 0,
+    fiscal_year INTEGER NOT NULL DEFAULT 2026,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_acc_entries_date ON accounting_entries(entry_date DESC);
+  CREATE INDEX IF NOT EXISTS idx_acc_entries_journal ON accounting_entries(journal_code, entry_date);
+  CREATE INDEX IF NOT EXISTS idx_acc_entries_source ON accounting_entries(source_type, source_id);
+
+  CREATE TABLE IF NOT EXISTS accounting_entry_lines (
+    id TEXT PRIMARY KEY,
+    entry_id TEXT NOT NULL,
+    account_code TEXT NOT NULL,
+    account_label TEXT NOT NULL DEFAULT '',
+    third_party_type TEXT NOT NULL DEFAULT '',
+    third_party_id TEXT NOT NULL DEFAULT '',
+    third_party_name TEXT NOT NULL DEFAULT '',
+    third_party_ice TEXT NOT NULL DEFAULT '',
+    third_party_if TEXT NOT NULL DEFAULT '',
+    debit REAL NOT NULL DEFAULT 0,
+    credit REAL NOT NULL DEFAULT 0,
+    tva_rate REAL NOT NULL DEFAULT 0,
+    tva_amount REAL NOT NULL DEFAULT 0,
+    letter_code TEXT NOT NULL DEFAULT '',
+    line_order INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (entry_id) REFERENCES accounting_entries(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_acc_lines_entry ON accounting_entry_lines(entry_id);
+  CREATE INDEX IF NOT EXISTS idx_acc_lines_account ON accounting_entry_lines(account_code);
+  CREATE INDEX IF NOT EXISTS idx_acc_lines_third_party ON accounting_entry_lines(third_party_id);
+
+  CREATE TABLE IF NOT EXISTS tax_declarations (
+    id TEXT PRIMARY KEY,
+    period_key TEXT UNIQUE NOT NULL,
+    year INTEGER NOT NULL,
+    periodicity TEXT NOT NULL DEFAULT 'monthly',
+    period_index INTEGER NOT NULL DEFAULT 1,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    collected_vat REAL NOT NULL DEFAULT 0,
+    deductible_vat REAL NOT NULL DEFAULT 0,
+    previous_credit REAL NOT NULL DEFAULT 0,
+    vat_due REAL NOT NULL DEFAULT 0,
+    credit_report REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'draft',
+    filed_at TEXT NOT NULL DEFAULT '',
+    od_entry_id TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
+
+{
+  const nowIso = new Date().toISOString();
+  const seedAccStmt = db.prepare(
+    `INSERT OR IGNORE INTO pcgm_accounts (
+      code, label_fr, label_ar, class_number, normal_balance, is_system, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const acc of DEFAULT_PCGM_ACCOUNTS) {
+    seedAccStmt.run(
+      acc.code,
+      acc.labelFr,
+      acc.labelAr,
+      acc.classNumber,
+      acc.normalBalance,
+      acc.isSystem ? 1 : 0,
+      acc.isActive ? 1 : 0,
+      nowIso,
+      nowIso
+    );
+  }
+}
 
 const authSessionColumns = (
   db.prepare('PRAGMA table_info(auth_sessions)').all() as Array<{ name: string }>
@@ -1132,6 +1247,29 @@ if (!customerPurchaseColumns.includes('credit_amount')) {
   db.exec('ALTER TABLE customer_purchases ADD COLUMN credit_amount REAL NOT NULL DEFAULT 0');
 }
 
+const supplierTableColumns = (
+  db.prepare('PRAGMA table_info(suppliers)').all() as Array<{ name: string }>
+).map((col) => col.name);
+if (!supplierTableColumns.includes('ice')) {
+  db.exec("ALTER TABLE suppliers ADD COLUMN ice TEXT NOT NULL DEFAULT ''");
+}
+if (!supplierTableColumns.includes('if_number')) {
+  db.exec("ALTER TABLE suppliers ADD COLUMN if_number TEXT NOT NULL DEFAULT ''");
+}
+if (!supplierTableColumns.includes('rc_number')) {
+  db.exec("ALTER TABLE suppliers ADD COLUMN rc_number TEXT NOT NULL DEFAULT ''");
+}
+
+if (!customerTableColumns.includes('ice')) {
+  db.exec("ALTER TABLE customers ADD COLUMN ice TEXT NOT NULL DEFAULT ''");
+}
+if (!customerTableColumns.includes('if_number')) {
+  db.exec("ALTER TABLE customers ADD COLUMN if_number TEXT NOT NULL DEFAULT ''");
+}
+if (!customerTableColumns.includes('rc_number')) {
+  db.exec("ALTER TABLE customers ADD COLUMN rc_number TEXT NOT NULL DEFAULT ''");
+}
+
 const AUDIT_TABLES = [
   'products',
   'product_history',
@@ -1148,6 +1286,7 @@ const AUDIT_TABLES = [
   'customer_purchases',
   'customer_credit_transactions',
   'supplier_purchases',
+  'accounting_entries',
 ] as const;
 
 for (const table of AUDIT_TABLES) {
@@ -1482,6 +1621,9 @@ interface CustomerRow {
   facebook_url: string;
   instagram_url: string;
   website_url: string;
+  ice?: string;
+  if_number?: string;
+  rc_number?: string;
   credit_enabled: number;
   credit_limit_mad: number;
   credit_alert_threshold_pct: number;
@@ -2232,6 +2374,9 @@ function mapSuppliersWithPurchases(rows: SupplierRow[]) {
       facebookUrl: row.facebook_url || '',
       instagramUrl: row.instagram_url || '',
       websiteUrl: row.website_url || '',
+      ice: row.ice || '',
+      ifNumber: row.if_number || '',
+      rcNumber: row.rc_number || '',
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       purchases,
@@ -2973,6 +3118,9 @@ function mapCustomersWithPurchases(rows: CustomerRow[]) {
       facebookUrl: row.facebook_url || '',
       instagramUrl: row.instagram_url || '',
       websiteUrl: row.website_url || '',
+      ice: row.ice || '',
+      ifNumber: row.if_number || '',
+      rcNumber: row.rc_number || '',
       creditEnabled: Boolean(row.credit_enabled) || limitMad > 0,
       creditLimitMad: limitMad,
       creditAlertThresholdPct:
@@ -4002,10 +4150,14 @@ async function startServer() {
     if (method === 'GET' && routePath === '/backup/export-zip') {
       return Boolean(perms.visibleSections?.settings);
     }
+    if (routePath.startsWith('/accounting')) {
+      return Boolean(perms.visibleSections?.accounting);
+    }
     if (method === 'GET' && routePath.startsWith('/export/')) {
       return Boolean(
         perms.visibleSections?.reports ||
           perms.visibleSections?.inventory ||
+          perms.visibleSections?.accounting ||
           perms.visibleSections?.settings
       );
     }
@@ -6932,6 +7084,8 @@ async function startServer() {
       companyIce: map.get('company_ice') ?? '',
       companyIf: map.get('company_if') ?? '',
       companyCnss: map.get('company_cnss') ?? '',
+      companyPatente: map.get('company_patente') ?? '',
+      companyLegalForm: map.get('company_legal_form') ?? 'SARL',
       printerMode: map.get('printer_mode') || 'pdf_system',
       printerPaper: map.get('printer_paper') || 'a4',
       printerName: map.get('printer_name') ?? '',
@@ -6991,6 +7145,8 @@ async function startServer() {
       companyIce?: string;
       companyIf?: string;
       companyCnss?: string;
+      companyPatente?: string;
+      companyLegalForm?: string;
       printerMode?: string;
       printerPaper?: string;
       printerName?: string;
@@ -7086,6 +7242,16 @@ async function startServer() {
     if (typeof body.companyCnss === 'string') {
       db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_cnss', ?)").run(
         body.companyCnss.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyPatente === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_patente', ?)").run(
+        body.companyPatente.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyLegalForm === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_legal_form', ?)").run(
+        body.companyLegalForm.trim().slice(0, 40)
       );
     }
     if (typeof body.printerMode === 'string' && ['pdf_system', 'thermal_bt', 'browser'].includes(body.printerMode)) {
@@ -7313,6 +7479,166 @@ async function startServer() {
       passwordSalt: u.password_salt,
     }));
 
+    const pcgmAccounts: PcgmAccount[] = (
+      db.prepare('SELECT * FROM pcgm_accounts ORDER BY code ASC').all() as Array<{
+        code: string;
+        label_fr: string;
+        label_ar: string;
+        class_number: number;
+        normal_balance: string;
+        is_system: number;
+        is_active: number;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((a) => ({
+      code: a.code,
+      labelFr: a.label_fr,
+      labelAr: a.label_ar || '',
+      classNumber: Number(a.class_number) || 1,
+      normalBalance: a.normal_balance === 'credit' ? 'credit' : 'debit',
+      isSystem: Boolean(a.is_system),
+      isActive: Boolean(a.is_active),
+      createdAt: a.created_at,
+      updatedAt: a.updated_at,
+    }));
+
+    const accLineStmt = db.prepare(
+      'SELECT * FROM accounting_entry_lines WHERE entry_id = ? ORDER BY line_order ASC'
+    );
+    const accountingEntries: AccountingEntry[] = (
+      db.prepare('SELECT * FROM accounting_entries ORDER BY entry_date ASC, entry_number ASC').all() as Array<{
+        id: string;
+        entry_number: string;
+        journal_code: string;
+        entry_date: string;
+        piece_number: string;
+        label: string;
+        source_type: string;
+        source_id: string;
+        payment_method: string;
+        is_manual: number;
+        is_validated: number;
+        fiscal_year: number;
+        branch_id?: string;
+        branch_name?: string;
+        created_by_user_id?: string;
+        created_by_user_name?: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((e) => ({
+      id: e.id,
+      entryNumber: e.entry_number,
+      journalCode: (['VT', 'AC', 'CA', 'BQ', 'OD'].includes(e.journal_code)
+        ? e.journal_code
+        : 'OD') as AccountingJournalCode,
+      entryDate: e.entry_date,
+      pieceNumber: e.piece_number || '',
+      label: e.label || '',
+      sourceType: e.source_type || 'manual',
+      sourceId: e.source_id || '',
+      paymentMethod: e.payment_method || '',
+      isManual: Boolean(e.is_manual),
+      isValidated: Boolean(e.is_validated),
+      fiscalYear: Number(e.fiscal_year) || new Date().getFullYear(),
+      branchId: e.branch_id || '',
+      branchName: e.branch_name || '',
+      createdByUserId: e.created_by_user_id || '',
+      createdByUserName: e.created_by_user_name || '',
+      createdAt: e.created_at,
+      updatedAt: e.updated_at,
+      lines: (accLineStmt.all(e.id) as Array<{
+        id: string;
+        entry_id: string;
+        account_code: string;
+        account_label: string;
+        third_party_type: string;
+        third_party_id: string;
+        third_party_name: string;
+        third_party_ice: string;
+        third_party_if: string;
+        debit: number;
+        credit: number;
+        tva_rate: number;
+        tva_amount: number;
+        letter_code: string;
+        line_order: number;
+      }>).map((l) => ({
+        id: l.id,
+        entryId: l.entry_id,
+        accountCode: l.account_code,
+        accountLabel: l.account_label || '',
+        thirdPartyType: (l.third_party_type === 'customer' || l.third_party_type === 'supplier'
+          ? l.third_party_type
+          : '') as '' | 'customer' | 'supplier',
+        thirdPartyId: l.third_party_id || '',
+        thirdPartyName: l.third_party_name || '',
+        thirdPartyIce: l.third_party_ice || '',
+        thirdPartyIf: l.third_party_if || '',
+        debit: Number(l.debit) || 0,
+        credit: Number(l.credit) || 0,
+        tvaRate: Number(l.tva_rate) || 0,
+        tvaAmount: Number(l.tva_amount) || 0,
+        letterCode: l.letter_code || '',
+        lineOrder: Number(l.line_order) || 0,
+      })),
+    }));
+
+    const taxDeclarations: TaxDeclarationRecord[] = (
+      db.prepare('SELECT * FROM tax_declarations ORDER BY start_date DESC').all() as Array<{
+        id: string;
+        period_key: string;
+        year: number;
+        periodicity: string;
+        period_index: number;
+        start_date: string;
+        end_date: string;
+        collected_vat: number;
+        deductible_vat: number;
+        previous_credit: number;
+        vat_due: number;
+        credit_report: number;
+        status: string;
+        filed_at: string;
+        od_entry_id: string;
+        payload_json: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((d) => ({
+      id: d.id,
+      periodKey: d.period_key,
+      year: Number(d.year) || new Date().getFullYear(),
+      periodicity: d.periodicity === 'quarterly' ? 'quarterly' : 'monthly',
+      periodIndex: Number(d.period_index) || 1,
+      startDate: d.start_date,
+      endDate: d.end_date,
+      collectedVat: Number(d.collected_vat) || 0,
+      deductibleVat: Number(d.deductible_vat) || 0,
+      previousCredit: Number(d.previous_credit) || 0,
+      vatDue: Number(d.vat_due) || 0,
+      creditReport: Number(d.credit_report) || 0,
+      status: (['draft', 'filed', 'paid'].includes(d.status) ? d.status : 'draft') as 'draft' | 'filed' | 'paid',
+      filedAt: d.filed_at || '',
+      odEntryId: d.od_entry_id || '',
+      payloadJson: d.payload_json || '{}',
+      createdAt: d.created_at,
+      updatedAt: d.updated_at,
+    }));
+
+    const rawTaxRow = db
+      .prepare("SELECT value FROM shop_settings WHERE key = 'accounting_tax_settings_json'")
+      .get() as { value: string } | undefined;
+    let taxSettings: MoroccanTaxSettings = getDefaultTaxSettings();
+    if (rawTaxRow?.value) {
+      try {
+        taxSettings = normalizeTaxSettings(JSON.parse(rawTaxRow.value));
+      } catch {
+        taxSettings = getDefaultTaxSettings();
+      }
+    }
+
     const baseData: Omit<AppFullBackupPayload, 'manifest'> = {
       products,
       productHistory,
@@ -7331,6 +7657,10 @@ async function startServer() {
       creditSlips,
       salesQuotes,
       returnSlips,
+      pcgmAccounts,
+      accountingEntries,
+      taxDeclarations,
+      taxSettings,
       settings: settingsPayload,
       rawShopSettings,
       metaConnections,
@@ -7400,6 +7730,10 @@ async function startServer() {
     };
 
     const tx = db.transaction(() => {
+      db.prepare('DELETE FROM tax_declarations').run();
+      db.prepare('DELETE FROM accounting_entry_lines').run();
+      db.prepare('DELETE FROM accounting_entries').run();
+      db.prepare('DELETE FROM pcgm_accounts').run();
       db.prepare('DELETE FROM auth_sessions').run();
       db.prepare('DELETE FROM app_users').run();
       db.prepare('DELETE FROM branches').run();
@@ -8230,6 +8564,128 @@ async function startServer() {
       }
       for (const rs of payload.returnSlips || []) {
         if (rs?.id) restoreAudit('return_slips', safeStr(rs.id).trim(), rs);
+      }
+
+      const restoreAccStmt = db.prepare(
+        `INSERT OR REPLACE INTO pcgm_accounts (
+          code, label_fr, label_ar, class_number, normal_balance, is_system, is_active, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const acc of DEFAULT_PCGM_ACCOUNTS) {
+        restoreAccStmt.run(
+          acc.code,
+          acc.labelFr,
+          acc.labelAr,
+          acc.classNumber,
+          acc.normalBalance,
+          1,
+          1,
+          now,
+          now
+        );
+      }
+      for (const acc of payload.pcgmAccounts || []) {
+        if (!acc?.code) continue;
+        restoreAccStmt.run(
+          safeStr(acc.code).trim(),
+          safeStr(acc.labelFr, acc.code),
+          safeStr(acc.labelAr),
+          safeInt(acc.classNumber, Number(String(acc.code).charAt(0)) || 1),
+          acc.normalBalance === 'credit' ? 'credit' : 'debit',
+          acc.isSystem ? 1 : 0,
+          acc.isActive === false ? 0 : 1,
+          safeStr(acc.createdAt, now) || now,
+          safeStr(acc.updatedAt, now) || now
+        );
+      }
+      const restoreEntryStmt = db.prepare(
+        `INSERT OR REPLACE INTO accounting_entries (
+          id, entry_number, journal_code, entry_date, piece_number, label,
+          source_type, source_id, source_hash, payment_method, is_manual, is_validated, fiscal_year, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const restoreLineStmt = db.prepare(
+        `INSERT INTO accounting_entry_lines (
+          id, entry_id, account_code, account_label, third_party_type, third_party_id,
+          third_party_name, third_party_ice, third_party_if, debit, credit, tva_rate, tva_amount, letter_code, line_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const entry of payload.accountingEntries || []) {
+        if (!entry?.id) continue;
+        const entryId = safeStr(entry.id).trim();
+        restoreEntryStmt.run(
+          entryId,
+          safeStr(entry.entryNumber, entryId),
+          safeStr(entry.journalCode, 'OD'),
+          safeStr(entry.entryDate, now.slice(0, 10)),
+          safeStr(entry.pieceNumber),
+          safeStr(entry.label),
+          safeStr(entry.sourceType, 'manual'),
+          safeStr(entry.sourceId),
+          '',
+          safeStr(entry.paymentMethod),
+          entry.isManual ? 1 : 0,
+          entry.isValidated ? 1 : 0,
+          safeInt(entry.fiscalYear, new Date().getFullYear()),
+          safeStr(entry.createdAt, now) || now,
+          safeStr(entry.updatedAt, now) || now
+        );
+        (entry.lines || []).forEach((line, idx) => {
+          restoreLineStmt.run(
+            safeStr(line.id, crypto.randomUUID()),
+            entryId,
+            safeStr(line.accountCode),
+            safeStr(line.accountLabel),
+            safeStr(line.thirdPartyType),
+            safeStr(line.thirdPartyId),
+            safeStr(line.thirdPartyName),
+            safeStr(line.thirdPartyIce),
+            safeStr(line.thirdPartyIf),
+            safeNum(line.debit, 0),
+            safeNum(line.credit, 0),
+            safeNum(line.tvaRate, 0),
+            safeNum(line.tvaAmount, 0),
+            safeStr(line.letterCode),
+            safeInt(line.lineOrder, idx)
+          );
+        });
+        restoreAudit('accounting_entries', entryId, entry);
+      }
+      const restoreDeclStmt = db.prepare(
+        `INSERT OR REPLACE INTO tax_declarations (
+          id, period_key, year, periodicity, period_index, start_date, end_date,
+          collected_vat, deductible_vat, previous_credit, vat_due, credit_report,
+          status, filed_at, od_entry_id, payload_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const decl of payload.taxDeclarations || []) {
+        if (!decl?.id || !decl?.periodKey) continue;
+        restoreDeclStmt.run(
+          safeStr(decl.id),
+          safeStr(decl.periodKey),
+          safeInt(decl.year, new Date().getFullYear()),
+          decl.periodicity === 'quarterly' ? 'quarterly' : 'monthly',
+          safeInt(decl.periodIndex, 1),
+          safeStr(decl.startDate),
+          safeStr(decl.endDate),
+          safeNum(decl.collectedVat, 0),
+          safeNum(decl.deductibleVat, 0),
+          safeNum(decl.previousCredit, 0),
+          safeNum(decl.vatDue, 0),
+          safeNum(decl.creditReport, 0),
+          safeStr(decl.status, 'draft'),
+          safeStr(decl.filedAt),
+          safeStr(decl.odEntryId),
+          safeStr(decl.payloadJson, '{}'),
+          safeStr(decl.createdAt, now) || now,
+          safeStr(decl.updatedAt, now) || now
+        );
+      }
+      if (payload.taxSettings) {
+        insertSetting.run(
+          'accounting_tax_settings_json',
+          JSON.stringify(normalizeTaxSettings(payload.taxSettings))
+        );
       }
     });
     tx();
@@ -9262,6 +9718,9 @@ async function startServer() {
       collateralIssueDate?: string;
       collateralDueDate?: string;
       collateralNotes?: string;
+      ice?: string;
+      ifNumber?: string;
+      rcNumber?: string;
     };
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (!name) {
@@ -9290,12 +9749,12 @@ async function startServer() {
     db.prepare(
       `INSERT INTO customers (
         id, code, name, phone, address, city, category, notes,
-        facebook_url, instagram_url, website_url,
+        facebook_url, instagram_url, website_url, ice, if_number, rc_number,
         credit_enabled, credit_limit_mad, credit_alert_threshold_pct, credit_conditions,
         collateral_check_number, collateral_bank_name, collateral_holder_name,
         collateral_amount_mad, collateral_issue_date, collateral_due_date, collateral_notes,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       code,
@@ -9308,6 +9767,9 @@ async function startServer() {
       typeof body.facebookUrl === 'string' ? body.facebookUrl.trim().slice(0, 240) : '',
       typeof body.instagramUrl === 'string' ? body.instagramUrl.trim().slice(0, 240) : '',
       typeof body.websiteUrl === 'string' ? body.websiteUrl.trim().slice(0, 240) : '',
+      typeof body.ice === 'string' ? body.ice.trim().slice(0, 40) : '',
+      typeof body.ifNumber === 'string' ? body.ifNumber.trim().slice(0, 40) : '',
+      typeof body.rcNumber === 'string' ? body.rcNumber.trim().slice(0, 40) : '',
       creditEnabled,
       creditLimitMad,
       creditAlertThresholdPct,
@@ -9366,6 +9828,9 @@ async function startServer() {
       collateralIssueDate?: string;
       collateralDueDate?: string;
       collateralNotes?: string;
+      ice?: string;
+      ifNumber?: string;
+      rcNumber?: string;
     };
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (!name) {
@@ -9404,6 +9869,7 @@ async function startServer() {
       `UPDATE customers SET
         name = ?, phone = ?, address = ?, city = ?, category = ?, notes = ?,
         facebook_url = ?, instagram_url = ?, website_url = ?,
+        ice = ?, if_number = ?, rc_number = ?,
         credit_enabled = ?, credit_limit_mad = ?, credit_alert_threshold_pct = ?, credit_conditions = ?,
         collateral_check_number = ?, collateral_bank_name = ?, collateral_holder_name = ?,
         collateral_amount_mad = ?, collateral_issue_date = ?, collateral_due_date = ?, collateral_notes = ?,
@@ -9419,6 +9885,9 @@ async function startServer() {
       typeof body.facebookUrl === 'string' ? body.facebookUrl.trim().slice(0, 240) : '',
       typeof body.instagramUrl === 'string' ? body.instagramUrl.trim().slice(0, 240) : '',
       typeof body.websiteUrl === 'string' ? body.websiteUrl.trim().slice(0, 240) : '',
+      typeof body.ice === 'string' ? body.ice.trim().slice(0, 40) : existing.ice || '',
+      typeof body.ifNumber === 'string' ? body.ifNumber.trim().slice(0, 40) : existing.if_number || '',
+      typeof body.rcNumber === 'string' ? body.rcNumber.trim().slice(0, 40) : existing.rc_number || '',
       creditEnabled,
       creditLimitMad,
       creditAlertThresholdPct,
@@ -10390,6 +10859,9 @@ async function startServer() {
       facebookUrl?: string;
       instagramUrl?: string;
       websiteUrl?: string;
+      ice?: string;
+      ifNumber?: string;
+      rcNumber?: string;
     };
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (!name) {
@@ -10406,8 +10878,8 @@ async function startServer() {
 
     db.prepare(
       `INSERT INTO suppliers (
-        id, code, name, phone, address, city, category, notes, facebook_url, instagram_url, website_url, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        id, code, name, phone, address, city, category, notes, facebook_url, instagram_url, website_url, ice, if_number, rc_number, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       code,
@@ -10420,6 +10892,9 @@ async function startServer() {
       typeof body.facebookUrl === 'string' ? body.facebookUrl.trim().slice(0, 240) : '',
       typeof body.instagramUrl === 'string' ? body.instagramUrl.trim().slice(0, 240) : '',
       typeof body.websiteUrl === 'string' ? body.websiteUrl.trim().slice(0, 240) : '',
+      typeof body.ice === 'string' ? body.ice.trim().slice(0, 40) : '',
+      typeof body.ifNumber === 'string' ? body.ifNumber.trim().slice(0, 40) : '',
+      typeof body.rcNumber === 'string' ? body.rcNumber.trim().slice(0, 40) : '',
       now,
       now
     );
@@ -10450,6 +10925,9 @@ async function startServer() {
       facebookUrl?: string;
       instagramUrl?: string;
       websiteUrl?: string;
+      ice?: string;
+      ifNumber?: string;
+      rcNumber?: string;
     };
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (!name) {
@@ -10467,7 +10945,9 @@ async function startServer() {
     const tx = db.transaction(() => {
       db.prepare(
         `UPDATE suppliers SET
-          name = ?, phone = ?, address = ?, city = ?, category = ?, notes = ?, facebook_url = ?, instagram_url = ?, website_url = ?, updated_at = ?
+          name = ?, phone = ?, address = ?, city = ?, category = ?, notes = ?,
+          facebook_url = ?, instagram_url = ?, website_url = ?,
+          ice = ?, if_number = ?, rc_number = ?, updated_at = ?
          WHERE id = ?`
       ).run(
         name,
@@ -10479,6 +10959,9 @@ async function startServer() {
         typeof body.facebookUrl === 'string' ? body.facebookUrl.trim().slice(0, 240) : '',
         typeof body.instagramUrl === 'string' ? body.instagramUrl.trim().slice(0, 240) : '',
         typeof body.websiteUrl === 'string' ? body.websiteUrl.trim().slice(0, 240) : '',
+        typeof body.ice === 'string' ? body.ice.trim().slice(0, 40) : existing.ice || '',
+        typeof body.ifNumber === 'string' ? body.ifNumber.trim().slice(0, 40) : existing.if_number || '',
+        typeof body.rcNumber === 'string' ? body.rcNumber.trim().slice(0, 40) : existing.rc_number || '',
         now,
         req.params.id
       );
@@ -12240,6 +12723,1427 @@ async function startServer() {
     }
     db.prepare('DELETE FROM return_slips WHERE id = ?').run(req.params.id);
     res.json({ ok: true });
+  });
+
+  // ============================================================================
+  // Module Comptabilité & Fiscalité Marocaine (PCGM / CGNC & DGI)
+  // ============================================================================
+
+  const getTaxSettingsFromDb = (): MoroccanTaxSettings => {
+    const row = db
+      .prepare("SELECT value FROM shop_settings WHERE key = 'accounting_tax_settings_json'")
+      .get() as { value: string } | undefined;
+    let parsed: unknown = null;
+    if (row?.value) {
+      try {
+        parsed = JSON.parse(row.value);
+      } catch {
+        parsed = null;
+      }
+    }
+    const normalized = normalizeTaxSettings(parsed);
+    const patRow = db
+      .prepare("SELECT value FROM shop_settings WHERE key = 'company_patente'")
+      .get() as { value: string } | undefined;
+    const legalRow = db
+      .prepare("SELECT value FROM shop_settings WHERE key = 'company_legal_form'")
+      .get() as { value: string } | undefined;
+    if (patRow?.value && !normalized.companyPatente) {
+      normalized.companyPatente = patRow.value;
+    }
+    if (legalRow?.value) {
+      normalized.companyLegalForm = normalizeTaxSettings({
+        ...normalized,
+        companyLegalForm: legalRow.value,
+      }).companyLegalForm;
+    }
+    return normalized;
+  };
+
+  const getPcgmAccountsFromDb = (): PcgmAccount[] => {
+    return (
+      db.prepare('SELECT * FROM pcgm_accounts ORDER BY code ASC').all() as Array<{
+        code: string;
+        label_fr: string;
+        label_ar: string;
+        class_number: number;
+        normal_balance: string;
+        is_system: number;
+        is_active: number;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((a) => ({
+      code: a.code,
+      labelFr: a.label_fr,
+      labelAr: a.label_ar || '',
+      classNumber: Number(a.class_number) || 1,
+      normalBalance: a.normal_balance === 'credit' ? 'credit' : 'debit',
+      isSystem: Boolean(a.is_system),
+      isActive: Boolean(a.is_active),
+      createdAt: a.created_at,
+      updatedAt: a.updated_at,
+    }));
+  };
+
+  const getAccountingEntriesFromDb = (): AccountingEntry[] => {
+    const lineStmt = db.prepare(
+      'SELECT * FROM accounting_entry_lines WHERE entry_id = ? ORDER BY line_order ASC'
+    );
+    return (
+      db
+        .prepare('SELECT * FROM accounting_entries ORDER BY entry_date DESC, entry_number DESC')
+        .all() as Array<{
+        id: string;
+        entry_number: string;
+        journal_code: string;
+        entry_date: string;
+        piece_number: string;
+        label: string;
+        source_type: string;
+        source_id: string;
+        payment_method: string;
+        is_manual: number;
+        is_validated: number;
+        fiscal_year: number;
+        branch_id?: string;
+        branch_name?: string;
+        created_by_user_id?: string;
+        created_by_user_name?: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((e) => ({
+      id: e.id,
+      entryNumber: e.entry_number,
+      journalCode: (['VT', 'AC', 'CA', 'BQ', 'OD'].includes(e.journal_code)
+        ? e.journal_code
+        : 'OD') as AccountingJournalCode,
+      entryDate: e.entry_date,
+      pieceNumber: e.piece_number || '',
+      label: e.label || '',
+      sourceType: e.source_type || 'manual',
+      sourceId: e.source_id || '',
+      paymentMethod: e.payment_method || '',
+      isManual: Boolean(e.is_manual),
+      isValidated: Boolean(e.is_validated),
+      fiscalYear: Number(e.fiscal_year) || new Date().getFullYear(),
+      branchId: e.branch_id || '',
+      branchName: e.branch_name || '',
+      createdByUserId: e.created_by_user_id || '',
+      createdByUserName: e.created_by_user_name || '',
+      createdAt: e.created_at,
+      updatedAt: e.updated_at,
+      lines: (
+        lineStmt.all(e.id) as Array<{
+          id: string;
+          entry_id: string;
+          account_code: string;
+          account_label: string;
+          third_party_type: string;
+          third_party_id: string;
+          third_party_name: string;
+          third_party_ice: string;
+          third_party_if: string;
+          debit: number;
+          credit: number;
+          tva_rate: number;
+          tva_amount: number;
+          letter_code: string;
+          line_order: number;
+        }>
+      ).map((l) => ({
+        id: l.id,
+        entryId: l.entry_id,
+        accountCode: l.account_code,
+        accountLabel: l.account_label || '',
+        thirdPartyType: (l.third_party_type === 'customer' || l.third_party_type === 'supplier'
+          ? l.third_party_type
+          : '') as '' | 'customer' | 'supplier',
+        thirdPartyId: l.third_party_id || '',
+        thirdPartyName: l.third_party_name || '',
+        thirdPartyIce: l.third_party_ice || '',
+        thirdPartyIf: l.third_party_if || '',
+        debit: Number(l.debit) || 0,
+        credit: Number(l.credit) || 0,
+        tvaRate: Number(l.tva_rate) || 0,
+        tvaAmount: Number(l.tva_amount) || 0,
+        letterCode: l.letter_code || '',
+        lineOrder: Number(l.line_order) || 0,
+      })),
+    }));
+  };
+
+  const getTaxDeclarationsFromDb = (): TaxDeclarationRecord[] => {
+    return (
+      db.prepare('SELECT * FROM tax_declarations ORDER BY start_date DESC').all() as Array<{
+        id: string;
+        period_key: string;
+        year: number;
+        periodicity: string;
+        period_index: number;
+        start_date: string;
+        end_date: string;
+        collected_vat: number;
+        deductible_vat: number;
+        previous_credit: number;
+        vat_due: number;
+        credit_report: number;
+        status: string;
+        filed_at: string;
+        od_entry_id: string;
+        payload_json: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    ).map((d) => ({
+      id: d.id,
+      periodKey: d.period_key,
+      year: Number(d.year) || new Date().getFullYear(),
+      periodicity: d.periodicity === 'quarterly' ? 'quarterly' : 'monthly',
+      periodIndex: Number(d.period_index) || 1,
+      startDate: d.start_date,
+      endDate: d.end_date,
+      collectedVat: Number(d.collected_vat) || 0,
+      deductibleVat: Number(d.deductible_vat) || 0,
+      previousCredit: Number(d.previous_credit) || 0,
+      vatDue: Number(d.vat_due) || 0,
+      creditReport: Number(d.credit_report) || 0,
+      status: (['draft', 'filed', 'paid'].includes(d.status) ? d.status : 'draft') as
+        | 'draft'
+        | 'filed'
+        | 'paid',
+      filedAt: d.filed_at || '',
+      odEntryId: d.od_entry_id || '',
+      payloadJson: d.payload_json || '{}',
+      createdAt: d.created_at,
+      updatedAt: d.updated_at,
+    }));
+  };
+
+  const generateNextAccountingEntryNumber = (journalCode: AccountingJournalCode, dateStr: string): string => {
+    const yymm = getYYMM(dateStr);
+    const prefix = `${journalCode}-${yymm}-`;
+    const rows = db
+      .prepare('SELECT entry_number FROM accounting_entries WHERE entry_number LIKE ?')
+      .all(`${prefix}%`) as Array<{ entry_number: string }>;
+    let maxSeq = 0;
+    for (const r of rows) {
+      const m = new RegExp(`^${journalCode}-\\d{4}-(\\d+)$`).exec(r.entry_number);
+      if (m) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+  };
+
+  const syncAccountingEntriesFromOperations = () => {
+    const taxSettings = getTaxSettingsFromDb();
+    const accountMap = new Map(getPcgmAccountsFromDb().map((a) => [a.code, a]));
+    const labelOf = (code: string) => accountMap.get(code)?.labelFr || code;
+
+    const customersById = new Map<string, { name: string; ice: string; ifNum: string }>();
+    for (const c of db.prepare('SELECT id, name, ice, if_number FROM customers').all() as Array<{
+      id: string;
+      name: string;
+      ice?: string;
+      if_number?: string;
+    }>) {
+      customersById.set(c.id, { name: c.name, ice: c.ice || '', ifNum: c.if_number || '' });
+    }
+
+    const suppliersById = new Map<string, { name: string; ice: string; ifNum: string }>();
+    for (const s of db.prepare('SELECT id, name, ice, if_number FROM suppliers').all() as Array<{
+      id: string;
+      name: string;
+      ice?: string;
+      if_number?: string;
+    }>) {
+      suppliersById.set(s.id, { name: s.name, ice: s.ice || '', ifNum: s.if_number || '' });
+    }
+
+    interface AutoGeneratedSpec {
+      sourceType: string;
+      sourceId: string;
+      journalCode: AccountingJournalCode;
+      entryDate: string;
+      pieceNumber: string;
+      label: string;
+      paymentMethod: string;
+      lines: Array<{
+        accountCode: string;
+        thirdPartyType?: '' | 'customer' | 'supplier';
+        thirdPartyId?: string;
+        thirdPartyName?: string;
+        thirdPartyIce?: string;
+        thirdPartyIf?: string;
+        debit: number;
+        credit: number;
+        tvaRate?: number;
+        tvaAmount?: number;
+      }>;
+    }
+
+    const desired: AutoGeneratedSpec[] = [];
+
+    const resolvePaymentAccount = (method: string): string => {
+      if (method === 'cash') return '5161';
+      if (method === 'check') return '5111';
+      if (method === 'bill_of_exchange') return '3425';
+      if (method === 'transfer' || method === 'card') return '5141';
+      return '3421';
+    };
+
+    // 1. Ventes POS / Factures (et BL si configuré)
+    const invoiceRows = db
+      .prepare('SELECT * FROM sales_invoices ORDER BY sale_date ASC, created_at ASC')
+      .all() as SalesInvoiceRow[];
+    for (const inv of invoiceRows) {
+      const docType = inv.document_type === 'bl' ? 'bl' : 'facture';
+      if (docType === 'bl' && !taxSettings.includeBlInJournal) continue;
+      const totalTtc = roundMad(inv.total_price);
+      if (totalTtc <= 0) continue;
+
+      const vatRate = taxSettings.defaultSalesVatRate;
+      let vatAmt = 0;
+      let htAmt = totalTtc;
+      if (vatRate > 0) {
+        if (taxSettings.vatOnMargin) {
+          const margin = Math.max(0, roundMad(totalTtc - (Number(inv.purchase_price) || 0)));
+          vatAmt = roundMad((margin * vatRate) / (100 + vatRate));
+          htAmt = roundMad(totalTtc - vatAmt);
+        } else {
+          htAmt = roundMad(totalTtc / (1 + vatRate / 100));
+          vatAmt = roundMad(totalTtc - htAmt);
+        }
+      }
+
+      const cust = customersById.get(inv.customer_id);
+      const custName = inv.customer_name || cust?.name || 'Client comptoir';
+      const custIce = cust?.ice || '';
+      const custIf = cust?.ifNum || '';
+
+      let splits: Array<{ method: string; amount: number }> = [];
+      try {
+        const parsed = JSON.parse(inv.payment_breakdown_json || '[]');
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          splits = parsed
+            .filter((s) => s && Number(s.amount) > 0)
+            .map((s) => ({ method: String(s.method || 'cash'), amount: roundMad(Number(s.amount)) }));
+        }
+      } catch {
+        splits = [];
+      }
+      if (splits.length === 0) {
+        splits = [{ method: inv.payment_method || 'cash', amount: totalTtc }];
+      }
+
+      const sumSplits = roundMad(splits.reduce((s, x) => s + x.amount, 0));
+      if (Math.abs(sumSplits - totalTtc) > 0.01) {
+        splits[0].amount = roundMad(splits[0].amount + (totalTtc - sumSplits));
+      }
+
+      const lines: AutoGeneratedSpec['lines'] = [];
+      for (const sp of splits) {
+        const accCode = resolvePaymentAccount(sp.method);
+        const isClientAccount = accCode === '3421' || accCode === '3425';
+        lines.push({
+          accountCode: accCode,
+          thirdPartyType: isClientAccount ? 'customer' : '',
+          thirdPartyId: isClientAccount ? inv.customer_id || '' : '',
+          thirdPartyName: isClientAccount ? custName : '',
+          thirdPartyIce: isClientAccount ? custIce : '',
+          thirdPartyIf: isClientAccount ? custIf : '',
+          debit: roundMad(sp.amount),
+          credit: 0,
+          tvaRate: vatRate,
+        });
+      }
+      lines.push({
+        accountCode: '7111',
+        thirdPartyType: 'customer',
+        thirdPartyId: inv.customer_id || '',
+        thirdPartyName: custName,
+        thirdPartyIce: custIce,
+        thirdPartyIf: custIf,
+        debit: 0,
+        credit: htAmt,
+        tvaRate: vatRate,
+      });
+      if (vatAmt > 0) {
+        lines.push({
+          accountCode: '4455',
+          thirdPartyType: 'customer',
+          thirdPartyId: inv.customer_id || '',
+          thirdPartyName: custName,
+          thirdPartyIce: custIce,
+          thirdPartyIf: custIf,
+          debit: 0,
+          credit: vatAmt,
+          tvaRate: vatRate,
+          tvaAmount: vatAmt,
+        });
+      }
+
+      desired.push({
+        sourceType: 'sales_invoice',
+        sourceId: inv.id,
+        journalCode: 'VT',
+        entryDate: (inv.sale_date || inv.created_at).slice(0, 10),
+        pieceNumber: inv.invoice_number,
+        label: `Vente ${inv.invoice_number} — ${custName}`,
+        paymentMethod: inv.payment_method || 'cash',
+        lines,
+      });
+    }
+
+    // 2. Avoirs & Retours sur ventes
+    const returnRows = db
+      .prepare('SELECT * FROM return_slips ORDER BY return_date ASC, created_at ASC')
+      .all() as ReturnSlipRow[];
+    for (const rs of returnRows) {
+      const totalTtc = roundMad(rs.total_amount);
+      if (totalTtc <= 0) continue;
+      const vatRate = taxSettings.defaultSalesVatRate;
+      const htAmt = vatRate > 0 && !taxSettings.vatOnMargin ? roundMad(totalTtc / (1 + vatRate / 100)) : totalTtc;
+      const vatAmt = roundMad(totalTtc - htAmt);
+      const cust = customersById.get(rs.customer_id);
+      const custName = rs.customer_name || cust?.name || 'Client';
+
+      const lines: AutoGeneratedSpec['lines'] = [
+        {
+          accountCode: '7119',
+          thirdPartyType: 'customer',
+          thirdPartyId: rs.customer_id || '',
+          thirdPartyName: custName,
+          thirdPartyIce: cust?.ice || '',
+          thirdPartyIf: cust?.ifNum || '',
+          debit: htAmt,
+          credit: 0,
+          tvaRate: vatRate,
+        },
+      ];
+      if (vatAmt > 0) {
+        lines.push({
+          accountCode: '4455',
+          thirdPartyType: 'customer',
+          thirdPartyId: rs.customer_id || '',
+          thirdPartyName: custName,
+          thirdPartyIce: cust?.ice || '',
+          thirdPartyIf: cust?.ifNum || '',
+          debit: vatAmt,
+          credit: 0,
+          tvaRate: vatRate,
+          tvaAmount: vatAmt,
+        });
+      }
+      lines.push({
+        accountCode: '3421',
+        thirdPartyType: 'customer',
+        thirdPartyId: rs.customer_id || '',
+        thirdPartyName: custName,
+        thirdPartyIce: cust?.ice || '',
+        thirdPartyIf: cust?.ifNum || '',
+        debit: 0,
+        credit: totalTtc,
+      });
+
+      desired.push({
+        sourceType: 'return_slip',
+        sourceId: rs.id,
+        journalCode: 'VT',
+        entryDate: (rs.return_date || rs.created_at).slice(0, 10),
+        pieceNumber: rs.return_number,
+        label: `Avoir / Retour ${rs.return_number} — ${custName}`,
+        paymentMethod: 'credit',
+        lines,
+      });
+    }
+
+    // 3. Bons de Commande / Achats (AC + règlement immédiat si non crédit)
+    const poRows = db
+      .prepare('SELECT * FROM purchase_orders ORDER BY order_date ASC, created_at ASC')
+      .all() as PurchaseOrderRow[];
+    for (const po of poRows) {
+      const totalTtc = roundMad(po.total_ttc);
+      if (totalTtc <= 0) continue;
+      const sup = suppliersById.get(po.supplier_id);
+      const supName = po.supplier_name || sup?.name || 'Fournisseur';
+      const supIce = sup?.ice || '';
+      const supIf = sup?.ifNum || '';
+      const vatTotal = roundMad((Number(po.tva_amount) || 0) + (Number(po.tax_extra) || 0));
+      const htAmt = roundMad(totalTtc - vatTotal);
+
+      const acLines: AutoGeneratedSpec['lines'] = [
+        {
+          accountCode: '6111',
+          thirdPartyType: 'supplier',
+          thirdPartyId: po.supplier_id || '',
+          thirdPartyName: supName,
+          thirdPartyIce: supIce,
+          thirdPartyIf: supIf,
+          debit: htAmt,
+          credit: 0,
+          tvaRate: Number(po.tva_rate) || 0,
+        },
+      ];
+      if (vatTotal > 0) {
+        acLines.push({
+          accountCode: '34552',
+          thirdPartyType: 'supplier',
+          thirdPartyId: po.supplier_id || '',
+          thirdPartyName: supName,
+          thirdPartyIce: supIce,
+          thirdPartyIf: supIf,
+          debit: vatTotal,
+          credit: 0,
+          tvaRate: Number(po.tva_rate) || 20,
+          tvaAmount: vatTotal,
+        });
+      }
+      acLines.push({
+        accountCode: '4411',
+        thirdPartyType: 'supplier',
+        thirdPartyId: po.supplier_id || '',
+        thirdPartyName: supName,
+        thirdPartyIce: supIce,
+        thirdPartyIf: supIf,
+        debit: 0,
+        credit: totalTtc,
+      });
+
+      desired.push({
+        sourceType: 'purchase_order',
+        sourceId: po.id,
+        journalCode: 'AC',
+        entryDate: (po.order_date || po.created_at).slice(0, 10),
+        pieceNumber: po.bc_number,
+        label: `Achat ${po.bc_number} — ${supName}`,
+        paymentMethod: po.payment_method || 'cash',
+        lines: acLines,
+      });
+
+      if (po.payment_method && po.payment_method !== 'credit') {
+        const payJournal: AccountingJournalCode = po.payment_method === 'cash' ? 'CA' : 'BQ';
+        const treasAcc = po.payment_method === 'cash' ? '5161' : '5141';
+        desired.push({
+          sourceType: 'purchase_order_payment',
+          sourceId: po.id,
+          journalCode: payJournal,
+          entryDate: (po.order_date || po.created_at).slice(0, 10),
+          pieceNumber: po.bc_number,
+          label: `Règlement Achat ${po.bc_number} — ${supName}`,
+          paymentMethod: po.payment_method,
+          lines: [
+            {
+              accountCode: '4411',
+              thirdPartyType: 'supplier',
+              thirdPartyId: po.supplier_id || '',
+              thirdPartyName: supName,
+              thirdPartyIce: supIce,
+              thirdPartyIf: supIf,
+              debit: totalTtc,
+              credit: 0,
+            },
+            {
+              accountCode: treasAcc,
+              debit: 0,
+              credit: totalTtc,
+            },
+          ],
+        });
+      }
+    }
+
+    // 4. Achats directs Fournisseurs (supplier_purchases)
+    const supPurchaseRows = db
+      .prepare('SELECT * FROM supplier_purchases ORDER BY purchase_date ASC, created_at ASC')
+      .all() as SupplierPurchaseRow[];
+    for (const sp of supPurchaseRows) {
+      const amount = roundMad(sp.total_cost);
+      if (amount <= 0) continue;
+      const sup = suppliersById.get(sp.supplier_id);
+      const supName = sup?.name || 'Fournisseur';
+      desired.push({
+        sourceType: 'supplier_purchase',
+        sourceId: sp.id,
+        journalCode: 'AC',
+        entryDate: (sp.purchase_date || sp.created_at).slice(0, 10),
+        pieceNumber: sp.product_code || sp.id.slice(0, 8).toUpperCase(),
+        label: `Achat fournisseur ${supName} — ${sp.product_name}`,
+        paymentMethod: sp.payment_method || 'cash',
+        lines: [
+          {
+            accountCode: '6111',
+            thirdPartyType: 'supplier',
+            thirdPartyId: sp.supplier_id,
+            thirdPartyName: supName,
+            thirdPartyIce: sup?.ice || '',
+            thirdPartyIf: sup?.ifNum || '',
+            debit: amount,
+            credit: 0,
+          },
+          {
+            accountCode: sp.payment_method === 'credit' ? '4411' : sp.payment_method === 'cash' ? '5161' : '5141',
+            thirdPartyType: sp.payment_method === 'credit' ? 'supplier' : '',
+            thirdPartyId: sp.payment_method === 'credit' ? sp.supplier_id : '',
+            thirdPartyName: sp.payment_method === 'credit' ? supName : '',
+            thirdPartyIce: sp.payment_method === 'credit' ? sup?.ice || '' : '',
+            thirdPartyIf: sp.payment_method === 'credit' ? sup?.ifNum || '' : '',
+            debit: 0,
+            credit: amount,
+          },
+        ],
+      });
+    }
+
+    // 5. Bons de Caisse (cash_vouchers)
+    const voucherRows = db
+      .prepare('SELECT * FROM cash_vouchers ORDER BY voucher_date ASC, created_at ASC')
+      .all() as CashVoucherRow[];
+    const categoryToAccount: Record<string, string> = {
+      electricity: '61251',
+      phone: '6145',
+      rent: '6131',
+      transport: '6142',
+      supplier: '4411',
+      return: '7119',
+      avoir: '7119',
+      other: '6125',
+    };
+    for (const cv of voucherRows) {
+      const amount = roundMad(cv.total_amount);
+      if (amount <= 0) continue;
+      if (cv.direction === 'in') {
+        desired.push({
+          sourceType: 'cash_voucher',
+          sourceId: cv.id,
+          journalCode: 'CA',
+          entryDate: (cv.voucher_date || cv.created_at).slice(0, 10),
+          pieceNumber: cv.bcss_number,
+          label: `Entrée Caisse ${cv.bcss_number}${cv.notes ? ` — ${cv.notes}` : ''}`,
+          paymentMethod: 'cash',
+          lines: [
+            { accountCode: '5161', debit: amount, credit: 0 },
+            { accountCode: '7585', debit: 0, credit: amount },
+          ],
+        });
+      } else {
+        const chargeAcc = categoryToAccount[cv.category] || '6125';
+        desired.push({
+          sourceType: 'cash_voucher',
+          sourceId: cv.id,
+          journalCode: 'CA',
+          entryDate: (cv.voucher_date || cv.created_at).slice(0, 10),
+          pieceNumber: cv.bcss_number,
+          label: `Dépense Caisse ${cv.bcss_number} (${cv.category})${cv.notes ? ` — ${cv.notes}` : ''}`,
+          paymentMethod: 'cash',
+          lines: [
+            { accountCode: chargeAcc, debit: amount, credit: 0 },
+            { accountCode: '5161', debit: 0, credit: amount },
+          ],
+        });
+      }
+    }
+
+    // 6. Portefeuille Chèques & Effets encaissés / impayés
+    const instRows = db
+      .prepare('SELECT * FROM payment_instruments ORDER BY due_date ASC, created_at ASC')
+      .all() as PaymentInstrumentRow[];
+    for (const inst of instRows) {
+      const amount = roundMad(inst.amount);
+      if (amount <= 0) continue;
+      const cust = customersById.get(inst.customer_id);
+      const custName = inst.customer_name || inst.holder_name || cust?.name || 'Client';
+      const sourceAcc = inst.instrument_type === 'bill_of_exchange' ? '3425' : '5111';
+
+      if (inst.status === 'collected') {
+        desired.push({
+          sourceType: 'payment_instrument_collected',
+          sourceId: inst.id,
+          journalCode: 'BQ',
+          entryDate: (inst.due_date || inst.receipt_date || inst.updated_at).slice(0, 10),
+          pieceNumber: inst.instrument_number || inst.invoice_number,
+          label: `Encaissement ${inst.instrument_type === 'bill_of_exchange' ? 'Effet' : 'Chèque'} ${inst.instrument_number} — ${custName}`,
+          paymentMethod: inst.instrument_type,
+          lines: [
+            { accountCode: '5141', debit: amount, credit: 0 },
+            {
+              accountCode: sourceAcc,
+              thirdPartyType: 'customer',
+              thirdPartyId: inst.customer_id || '',
+              thirdPartyName: custName,
+              debit: 0,
+              credit: amount,
+              tvaRate: taxSettings.defaultSalesVatRate,
+            },
+          ],
+        });
+      } else if (inst.status === 'bounced') {
+        desired.push({
+          sourceType: 'payment_instrument_bounced',
+          sourceId: inst.id,
+          journalCode: 'OD',
+          entryDate: (inst.updated_at || inst.due_date).slice(0, 10),
+          pieceNumber: inst.instrument_number || inst.invoice_number,
+          label: `Impayé ${inst.instrument_number} — ${custName}`,
+          paymentMethod: inst.instrument_type,
+          lines: [
+            {
+              accountCode: '3424',
+              thirdPartyType: 'customer',
+              thirdPartyId: inst.customer_id || '',
+              thirdPartyName: custName,
+              debit: amount,
+              credit: 0,
+            },
+            {
+              accountCode: sourceAcc,
+              thirdPartyType: 'customer',
+              thirdPartyId: inst.customer_id || '',
+              thirdPartyName: custName,
+              debit: 0,
+              credit: amount,
+            },
+          ],
+        });
+      }
+    }
+
+    // 7. Remboursements crédit clients
+    const creditTxRows = db
+      .prepare("SELECT * FROM customer_credit_transactions WHERE tx_type = 'repayment' ORDER BY tx_date ASC")
+      .all() as CustomerCreditTransactionRow[];
+    for (const ctxRow of creditTxRows) {
+      const amount = roundMad(ctxRow.amount);
+      if (amount <= 0) continue;
+      const cust = customersById.get(ctxRow.customer_id);
+      const custName = cust?.name || 'Client';
+      const isCash = ctxRow.payment_method === 'cash';
+      desired.push({
+        sourceType: 'customer_credit_repayment',
+        sourceId: ctxRow.id,
+        journalCode: isCash ? 'CA' : 'BQ',
+        entryDate: (ctxRow.tx_date || ctxRow.created_at).slice(0, 10),
+        pieceNumber: ctxRow.reference || `REG-${ctxRow.id.slice(0, 6).toUpperCase()}`,
+        label: `Règlement client ${custName}${ctxRow.reference ? ` (${ctxRow.reference})` : ''}`,
+        paymentMethod: ctxRow.payment_method || 'cash',
+        lines: [
+          { accountCode: isCash ? '5161' : '5141', debit: amount, credit: 0 },
+          {
+            accountCode: '3421',
+            thirdPartyType: 'customer',
+            thirdPartyId: ctxRow.customer_id,
+            thirdPartyName: custName,
+            thirdPartyIce: cust?.ice || '',
+            thirdPartyIf: cust?.ifNum || '',
+            debit: 0,
+            credit: amount,
+            tvaRate: taxSettings.defaultSalesVatRate,
+          },
+        ],
+      });
+    }
+
+    const now = new Date().toISOString();
+    const existingAutoRows = db
+      .prepare('SELECT id, entry_number, source_type, source_id, source_hash, is_validated FROM accounting_entries WHERE is_manual = 0')
+      .all() as Array<{
+      id: string;
+      entry_number: string;
+      source_type: string;
+      source_id: string;
+      source_hash: string;
+      is_validated: number;
+    }>;
+
+    const existingMap = new Map(existingAutoRows.map((r) => [`${r.source_type}::${r.source_id}`, r]));
+    const desiredKeys = new Set<string>();
+
+    const tx = db.transaction(() => {
+      const insertEntry = db.prepare(
+        `INSERT INTO accounting_entries (
+          id, entry_number, journal_code, entry_date, piece_number, label,
+          source_type, source_id, source_hash, payment_method, is_manual, is_validated, fiscal_year, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+      );
+      const updateEntry = db.prepare(
+        `UPDATE accounting_entries
+         SET journal_code = ?, entry_date = ?, piece_number = ?, label = ?, source_hash = ?, payment_method = ?, fiscal_year = ?, updated_at = ?
+         WHERE id = ?`
+      );
+      const deleteLines = db.prepare('DELETE FROM accounting_entry_lines WHERE entry_id = ?');
+      const insertLine = db.prepare(
+        `INSERT INTO accounting_entry_lines (
+          id, entry_id, account_code, account_label, third_party_type, third_party_id,
+          third_party_name, third_party_ice, third_party_if, debit, credit, tva_rate, tva_amount, letter_code, line_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const spec of desired) {
+        const key = `${spec.sourceType}::${spec.sourceId}`;
+        desiredKeys.add(key);
+        const hashPayload = JSON.stringify({
+          journalCode: spec.journalCode,
+          entryDate: spec.entryDate,
+          pieceNumber: spec.pieceNumber,
+          label: spec.label,
+          paymentMethod: spec.paymentMethod,
+          lines: spec.lines,
+        });
+        const sourceHash = crypto.createHash('sha256').update(hashPayload).digest('hex').slice(0, 24);
+        const fiscalYear = Number.parseInt(spec.entryDate.slice(0, 4), 10) || new Date().getFullYear();
+        const existing = existingMap.get(key);
+
+        if (existing) {
+          if (existing.is_validated || existing.source_hash === sourceHash) {
+            continue;
+          }
+          // Preserve existing letter_code by accountCode if possible
+          const oldLines = db
+            .prepare('SELECT account_code, third_party_id, letter_code FROM accounting_entry_lines WHERE entry_id = ?')
+            .all(existing.id) as Array<{ account_code: string; third_party_id: string; letter_code: string }>;
+          const letterLookup = new Map(
+            oldLines
+              .filter((ol) => ol.letter_code)
+              .map((ol) => [`${ol.account_code}::${ol.third_party_id}`, ol.letter_code])
+          );
+
+          updateEntry.run(
+            spec.journalCode,
+            spec.entryDate,
+            spec.pieceNumber,
+            spec.label,
+            sourceHash,
+            spec.paymentMethod,
+            fiscalYear,
+            now,
+            existing.id
+          );
+          deleteLines.run(existing.id);
+          spec.lines.forEach((line, idx) => {
+            const preservedLetter =
+              letterLookup.get(`${line.accountCode}::${line.thirdPartyId || ''}`) || '';
+            insertLine.run(
+              crypto.randomUUID(),
+              existing.id,
+              line.accountCode,
+              labelOf(line.accountCode),
+              line.thirdPartyType || '',
+              line.thirdPartyId || '',
+              line.thirdPartyName || '',
+              line.thirdPartyIce || '',
+              line.thirdPartyIf || '',
+              roundMad(line.debit),
+              roundMad(line.credit),
+              Number(line.tvaRate) || 0,
+              roundMad(line.tvaAmount || 0),
+              preservedLetter,
+              idx
+            );
+          });
+        } else {
+          const entryId = crypto.randomUUID();
+          const entryNumber = generateNextAccountingEntryNumber(spec.journalCode, spec.entryDate);
+          insertEntry.run(
+            entryId,
+            entryNumber,
+            spec.journalCode,
+            spec.entryDate,
+            spec.pieceNumber,
+            spec.label,
+            spec.sourceType,
+            spec.sourceId,
+            sourceHash,
+            spec.paymentMethod,
+            fiscalYear,
+            now,
+            now
+          );
+          spec.lines.forEach((line, idx) => {
+            insertLine.run(
+              crypto.randomUUID(),
+              entryId,
+              line.accountCode,
+              labelOf(line.accountCode),
+              line.thirdPartyType || '',
+              line.thirdPartyId || '',
+              line.thirdPartyName || '',
+              line.thirdPartyIce || '',
+              line.thirdPartyIf || '',
+              roundMad(line.debit),
+              roundMad(line.credit),
+              Number(line.tvaRate) || 0,
+              roundMad(line.tvaAmount || 0),
+              '',
+              idx
+            );
+          });
+        }
+      }
+
+      // Remove obsolete unvalidated auto-generated entries (e.g., deleted invoices/orders)
+      for (const existing of existingAutoRows) {
+        if (existing.is_validated) continue;
+        const key = `${existing.source_type}::${existing.source_id}`;
+        if (!desiredKeys.has(key)) {
+          db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(existing.id);
+        }
+      }
+
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('accounting_last_synced_at', ?)").run(
+        now
+      );
+    });
+    tx();
+  };
+
+  const buildAccountingWorkspaceResponse = () => {
+    const accounts = getPcgmAccountsFromDb();
+    const entries = getAccountingEntriesFromDb();
+    const taxSettings = getTaxSettingsFromDb();
+    const declarations = getTaxDeclarationsFromDb();
+    const shopSettings = buildSettingsPayload();
+    const legalMentions = checkMoroccanLegalMentions(
+      {
+        storeName: shopSettings.storeName,
+        companyIce: shopSettings.companyIce,
+        companyIf: shopSettings.companyIf,
+        companyRc: shopSettings.companyRc,
+        companyPatente: shopSettings.companyPatente,
+        companyCnss: shopSettings.companyCnss,
+        companyAddress: shopSettings.companyAddress,
+      },
+      taxSettings
+    );
+    const lastSyncRow = db
+      .prepare("SELECT value FROM shop_settings WHERE key = 'accounting_last_synced_at'")
+      .get() as { value: string } | undefined;
+    const unbilledBlCount = (
+      db.prepare("SELECT COUNT(*) as cnt FROM sales_invoices WHERE document_type = 'bl'").get() as {
+        cnt: number;
+      }
+    ).cnt;
+    const suppliersCountMissingTaxId = (
+      db
+        .prepare("SELECT COUNT(*) as cnt FROM suppliers WHERE TRIM(ice) = '' OR TRIM(if_number) = ''")
+        .get() as { cnt: number }
+    ).cnt;
+
+    return {
+      accounts,
+      entries,
+      taxSettings,
+      declarations,
+      legalMentions,
+      lastSyncedAt: lastSyncRow?.value || new Date().toISOString(),
+      unbilledBlCount,
+      suppliersCountMissingTaxId,
+    };
+  };
+
+  app.get('/api/accounting/workspace', (req: Request, res: Response) => {
+    const syncParam = String(req.query.sync || '1');
+    if (syncParam !== '0') {
+      syncAccountingEntriesFromOperations();
+    }
+    res.json(buildAccountingWorkspaceResponse());
+  });
+
+  app.post('/api/accounting/sync', (_req: Request, res: Response) => {
+    syncAccountingEntriesFromOperations();
+    res.json(buildAccountingWorkspaceResponse());
+  });
+
+  app.put('/api/accounting/tax-settings', (req: Request, res: Response) => {
+    const body = req.body as Partial<MoroccanTaxSettings> & {
+      storeName?: string;
+      companyIce?: string;
+      companyIf?: string;
+      companyRc?: string;
+      companyCnss?: string;
+      companyAddress?: string;
+    };
+    const merged = normalizeTaxSettings({
+      ...getTaxSettingsFromDb(),
+      ...body,
+    });
+    db.prepare(
+      "INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('accounting_tax_settings_json', ?)"
+    ).run(JSON.stringify(merged));
+    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_patente', ?)").run(
+      merged.companyPatente
+    );
+    db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_legal_form', ?)").run(
+      merged.companyLegalForm
+    );
+
+    if (typeof body.storeName === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('store_name', ?)").run(
+        body.storeName.trim().slice(0, 80)
+      );
+    }
+    if (typeof body.companyIce === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_ice', ?)").run(
+        body.companyIce.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyIf === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_if', ?)").run(
+        body.companyIf.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyRc === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_rc', ?)").run(
+        body.companyRc.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyCnss === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_cnss', ?)").run(
+        body.companyCnss.trim().slice(0, 60)
+      );
+    }
+    if (typeof body.companyAddress === 'string') {
+      db.prepare("INSERT OR REPLACE INTO shop_settings (key, value) VALUES ('company_address', ?)").run(
+        body.companyAddress.trim().slice(0, 240)
+      );
+    }
+
+    syncAccountingEntriesFromOperations();
+    res.json({
+      workspace: buildAccountingWorkspaceResponse(),
+      settings: buildSettingsPayload(),
+    });
+  });
+
+  app.post('/api/accounting/accounts', (req: Request, res: Response) => {
+    const body = req.body as {
+      code?: string;
+      labelFr?: string;
+      labelAr?: string;
+      classNumber?: number;
+      normalBalance?: string;
+    };
+    const code = String(body?.code || '')
+      .trim()
+      .replace(/[^0-9A-Za-z]/g, '')
+      .slice(0, 16);
+    const labelFr = String(body?.labelFr || '').trim();
+    if (!code || !labelFr) {
+      res.status(400).json({ error: 'Account code and label are required' });
+      return;
+    }
+    const cls =
+      Number(body.classNumber) >= 1 && Number(body.classNumber) <= 8
+        ? Math.trunc(Number(body.classNumber))
+        : Number(code.charAt(0)) || 6;
+    const normalBalance =
+      body.normalBalance === 'credit' || (body.normalBalance !== 'debit' && [1, 4, 7].includes(cls))
+        ? 'credit'
+        : 'debit';
+    const now = new Date().toISOString();
+    const existing = db.prepare('SELECT code FROM pcgm_accounts WHERE code = ?').get(code);
+    if (existing) {
+      res.status(409).json({ error: 'Account code already exists' });
+      return;
+    }
+    db.prepare(
+      `INSERT INTO pcgm_accounts (
+        code, label_fr, label_ar, class_number, normal_balance, is_system, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)`
+    ).run(code, labelFr, String(body.labelAr || '').trim(), cls, normalBalance, now, now);
+    res.status(201).json({ accounts: getPcgmAccountsFromDb() });
+  });
+
+  app.put('/api/accounting/accounts/:code', (req: Request, res: Response) => {
+    const code = String(req.params.code || '').trim();
+    const existing = db.prepare('SELECT * FROM pcgm_accounts WHERE code = ?').get(code) as
+      | { code: string; label_fr: string; label_ar: string; normal_balance: string; is_active: number }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Account not found' });
+      return;
+    }
+    const body = req.body as { labelFr?: string; labelAr?: string; isActive?: boolean; normalBalance?: string };
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE pcgm_accounts SET label_fr = ?, label_ar = ?, normal_balance = ?, is_active = ?, updated_at = ? WHERE code = ?`
+    ).run(
+      typeof body.labelFr === 'string' && body.labelFr.trim() ? body.labelFr.trim() : existing.label_fr,
+      typeof body.labelAr === 'string' ? body.labelAr.trim() : existing.label_ar,
+      body.normalBalance === 'credit' || body.normalBalance === 'debit'
+        ? body.normalBalance
+        : existing.normal_balance,
+      typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : existing.is_active,
+      now,
+      code
+    );
+    res.json({ accounts: getPcgmAccountsFromDb() });
+  });
+
+  app.delete('/api/accounting/accounts/:code', (req: Request, res: Response) => {
+    const code = String(req.params.code || '').trim();
+    const existing = db.prepare('SELECT is_system FROM pcgm_accounts WHERE code = ?').get(code) as
+      | { is_system: number }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Account not found' });
+      return;
+    }
+    if (existing.is_system) {
+      res.status(400).json({ error: 'System PCGM accounts cannot be deleted' });
+      return;
+    }
+    db.prepare('DELETE FROM pcgm_accounts WHERE code = ?').run(code);
+    res.json({ accounts: getPcgmAccountsFromDb() });
+  });
+
+  app.post('/api/accounting/entries', (req: Request, res: Response) => {
+    const body = req.body as {
+      journalCode?: AccountingJournalCode;
+      entryDate?: string;
+      pieceNumber?: string;
+      label?: string;
+      paymentMethod?: string;
+      isValidated?: boolean;
+      lines?: Array<{
+        accountCode: string;
+        accountLabel?: string;
+        thirdPartyType?: '' | 'customer' | 'supplier';
+        thirdPartyId?: string;
+        thirdPartyName?: string;
+        thirdPartyIce?: string;
+        thirdPartyIf?: string;
+        debit: number;
+        credit: number;
+        tvaRate?: number;
+        tvaAmount?: number;
+      }>;
+    };
+
+    const journalCode: AccountingJournalCode = ['VT', 'AC', 'CA', 'BQ', 'OD'].includes(
+      String(body?.journalCode)
+    )
+      ? (body.journalCode as AccountingJournalCode)
+      : 'OD';
+    const entryDate = String(body?.entryDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const label = String(body?.label || '').trim();
+    const lines = Array.isArray(body?.lines) ? body.lines : [];
+    if (!label || lines.length < 2) {
+      res.status(400).json({ error: 'Label and at least two accounting lines are required' });
+      return;
+    }
+
+    const cleanedLines = lines
+      .map((l) => ({
+        accountCode: String(l.accountCode || '').trim(),
+        accountLabel: String(l.accountLabel || '').trim(),
+        thirdPartyType: (l.thirdPartyType === 'customer' || l.thirdPartyType === 'supplier'
+          ? l.thirdPartyType
+          : '') as '' | 'customer' | 'supplier',
+        thirdPartyId: String(l.thirdPartyId || '').trim(),
+        thirdPartyName: String(l.thirdPartyName || '').trim(),
+        thirdPartyIce: String(l.thirdPartyIce || '').trim(),
+        thirdPartyIf: String(l.thirdPartyIf || '').trim(),
+        debit: Math.max(0, roundMad(Number(l.debit) || 0)),
+        credit: Math.max(0, roundMad(Number(l.credit) || 0)),
+        tvaRate: Number(l.tvaRate) || 0,
+        tvaAmount: roundMad(Number(l.tvaAmount) || 0),
+      }))
+      .filter((l) => l.accountCode && (l.debit > 0 || l.credit > 0));
+
+    const totalDebit = roundMad(cleanedLines.reduce((s, l) => s + l.debit, 0));
+    const totalCredit = roundMad(cleanedLines.reduce((s, l) => s + l.credit, 0));
+    if (cleanedLines.length < 2 || totalDebit <= 0 || Math.abs(totalDebit - totalCredit) >= 0.01) {
+      res.status(400).json({ error: 'Unbalanced entry: Total Débit must equal Total Crédit' });
+      return;
+    }
+
+    const accountMap = new Map(getPcgmAccountsFromDb().map((a) => [a.code, a]));
+    const now = new Date().toISOString();
+    const entryId = crypto.randomUUID();
+    const entryNumber = generateNextAccountingEntryNumber(journalCode, entryDate);
+    const fiscalYear = Number.parseInt(entryDate.slice(0, 4), 10) || new Date().getFullYear();
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO accounting_entries (
+          id, entry_number, journal_code, entry_date, piece_number, label,
+          source_type, source_id, source_hash, payment_method, is_manual, is_validated, fiscal_year, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'manual', '', '', ?, 1, ?, ?, ?, ?)`
+      ).run(
+        entryId,
+        entryNumber,
+        journalCode,
+        entryDate,
+        String(body.pieceNumber || entryNumber).trim(),
+        label,
+        String(body.paymentMethod || ''),
+        body.isValidated ? 1 : 0,
+        fiscalYear,
+        now,
+        now
+      );
+
+      const lineStmt = db.prepare(
+        `INSERT INTO accounting_entry_lines (
+          id, entry_id, account_code, account_label, third_party_type, third_party_id,
+          third_party_name, third_party_ice, third_party_if, debit, credit, tva_rate, tva_amount, letter_code, line_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`
+      );
+      cleanedLines.forEach((l, idx) => {
+        lineStmt.run(
+          crypto.randomUUID(),
+          entryId,
+          l.accountCode,
+          l.accountLabel || accountMap.get(l.accountCode)?.labelFr || l.accountCode,
+          l.thirdPartyType,
+          l.thirdPartyId,
+          l.thirdPartyName,
+          l.thirdPartyIce,
+          l.thirdPartyIf,
+          l.debit,
+          l.credit,
+          l.tvaRate,
+          l.tvaAmount,
+          idx
+        );
+      });
+    });
+    tx();
+    stampAudit('accounting_entries', entryId);
+
+    res.status(201).json(buildAccountingWorkspaceResponse());
+  });
+
+  app.delete('/api/accounting/entries/:id', (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT id, is_manual, is_validated FROM accounting_entries WHERE id = ?')
+      .get(req.params.id) as { id: string; is_manual: number; is_validated: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Accounting entry not found' });
+      return;
+    }
+    if (!existing.is_manual) {
+      res.status(400).json({ error: 'Only manual entries can be deleted directly' });
+      return;
+    }
+    db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(existing.id);
+    res.json(buildAccountingWorkspaceResponse());
+  });
+
+  app.post('/api/accounting/lettrage', (req: Request, res: Response) => {
+    const body = req.body as { lineIds?: string[]; action?: 'letter' | 'unletter' };
+    const lineIds = Array.isArray(body?.lineIds)
+      ? body.lineIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    if (lineIds.length === 0) {
+      res.status(400).json({ error: 'No lines selected' });
+      return;
+    }
+    const placeholders = lineIds.map(() => '?').join(',');
+    if (body.action === 'unletter') {
+      db.prepare(`UPDATE accounting_entry_lines SET letter_code = '' WHERE id IN (${placeholders})`).run(
+        ...lineIds
+      );
+      res.json(buildAccountingWorkspaceResponse());
+      return;
+    }
+
+    const rows = db
+      .prepare(`SELECT id, debit, credit FROM accounting_entry_lines WHERE id IN (${placeholders})`)
+      .all(...lineIds) as Array<{ id: string; debit: number; credit: number }>;
+    if (rows.length < 2) {
+      res.status(400).json({ error: 'Select at least two lines to letter' });
+      return;
+    }
+    const totalDebit = roundMad(rows.reduce((s, r) => s + Number(r.debit || 0), 0));
+    const totalCredit = roundMad(rows.reduce((s, r) => s + Number(r.credit || 0), 0));
+    if (Math.abs(totalDebit - totalCredit) >= 0.01) {
+      res.status(400).json({ error: 'Selected lines are not balanced (Debit != Credit)' });
+      return;
+    }
+
+    // Generate next AA, AB, AC ... letter code
+    const usedCodes = new Set(
+      (
+        db
+          .prepare("SELECT DISTINCT letter_code FROM accounting_entry_lines WHERE letter_code != ''")
+          .all() as Array<{ letter_code: string }>
+      ).map((r) => r.letter_code)
+    );
+    let nextCode = 'AA';
+    const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    outer: for (let i = 0; i < alpha.length; i++) {
+      for (let j = 0; j < alpha.length; j++) {
+        const candidate = `${alpha[i]}${alpha[j]}`;
+        if (!usedCodes.has(candidate)) {
+          nextCode = candidate;
+          break outer;
+        }
+      }
+    }
+
+    db.prepare(`UPDATE accounting_entry_lines SET letter_code = ? WHERE id IN (${placeholders})`).run(
+      nextCode,
+      ...lineIds
+    );
+    res.json({
+      letterCode: nextCode,
+      workspace: buildAccountingWorkspaceResponse(),
+    });
+  });
+
+  app.post('/api/accounting/vat/declare', (req: Request, res: Response) => {
+    const body = req.body as {
+      year?: number;
+      periodicity?: 'monthly' | 'quarterly';
+      periodIndex?: number;
+      status?: 'draft' | 'filed' | 'paid';
+      postLiquidationOd?: boolean;
+    };
+    syncAccountingEntriesFromOperations();
+    const taxSettings = getTaxSettingsFromDb();
+    const year = Number(body?.year) || taxSettings.fiscalYear || new Date().getFullYear();
+    const periodicity = body?.periodicity === 'quarterly' ? 'quarterly' : 'monthly';
+    const periodIndex = Number(body?.periodIndex) || 1;
+    const entries = getAccountingEntriesFromDb();
+    const declarations = getTaxDeclarationsFromDb();
+    const report = computeVatDeclarationReport(
+      entries,
+      taxSettings,
+      declarations,
+      year,
+      periodicity,
+      periodIndex
+    );
+
+    const now = new Date().toISOString();
+    const existing = db
+      .prepare('SELECT * FROM tax_declarations WHERE period_key = ?')
+      .get(report.periodKey) as { id: string; od_entry_id: string } | undefined;
+    const declId = existing?.id || crypto.randomUUID();
+    let odEntryId = existing?.od_entry_id || '';
+    const status = ['draft', 'filed', 'paid'].includes(String(body?.status))
+      ? (body.status as 'draft' | 'filed' | 'paid')
+      : 'filed';
+
+    const tx = db.transaction(() => {
+      if (body?.postLiquidationOd && !odEntryId && (report.totalCollectedVat > 0 || report.totalDeductibleVat > 0)) {
+        odEntryId = crypto.randomUUID();
+        const entryNumber = generateNextAccountingEntryNumber('OD', report.endDate);
+        const odLines: Array<{ accountCode: string; debit: number; credit: number }> = [];
+        if (report.totalCollectedVat > 0) {
+          odLines.push({ accountCode: '4455', debit: report.totalCollectedVat, credit: 0 });
+        }
+        if (report.deductibleImmobVat > 0) {
+          odLines.push({ accountCode: '34551', debit: 0, credit: report.deductibleImmobVat });
+        }
+        if (report.deductibleChargesVat > 0) {
+          odLines.push({ accountCode: '34552', debit: 0, credit: report.deductibleChargesVat });
+        }
+        if (report.previousCredit > 0) {
+          odLines.push({ accountCode: '3456', debit: 0, credit: report.previousCredit });
+        }
+        if (report.vatNetDue > 0) {
+          odLines.push({ accountCode: '4456', debit: 0, credit: report.vatNetDue });
+        }
+        if (report.creditToCarryForward > 0) {
+          odLines.push({ accountCode: '3456', debit: report.creditToCarryForward, credit: 0 });
+        }
+
+        const totalD = roundMad(odLines.reduce((s, l) => s + l.debit, 0));
+        const totalC = roundMad(odLines.reduce((s, l) => s + l.credit, 0));
+        if (odLines.length >= 2 && Math.abs(totalD - totalC) < 0.05) {
+          const accountMap = new Map(getPcgmAccountsFromDb().map((a) => [a.code, a]));
+          db.prepare(
+            `INSERT INTO accounting_entries (
+              id, entry_number, journal_code, entry_date, piece_number, label,
+              source_type, source_id, source_hash, payment_method, is_manual, is_validated, fiscal_year, created_at, updated_at
+            ) VALUES (?, ?, 'OD', ?, ?, ?, 'vat_liquidation', ?, '', '', 1, 1, ?, ?, ?)`
+          ).run(
+            odEntryId,
+            entryNumber,
+            report.endDate,
+            `TVA-${report.periodKey}`,
+            `Centralisation & Liquidation TVA ${report.periodKey}`,
+            declId,
+            year,
+            now,
+            now
+          );
+          const lineStmt = db.prepare(
+            `INSERT INTO accounting_entry_lines (
+              id, entry_id, account_code, account_label, third_party_type, third_party_id,
+              third_party_name, third_party_ice, third_party_if, debit, credit, tva_rate, tva_amount, letter_code, line_order
+            ) VALUES (?, ?, ?, ?, '', '', '', '', '', ?, ?, 0, 0, '', ?)`
+          );
+          odLines.forEach((l, idx) => {
+            lineStmt.run(
+              crypto.randomUUID(),
+              odEntryId,
+              l.accountCode,
+              accountMap.get(l.accountCode)?.labelFr || l.accountCode,
+              roundMad(l.debit),
+              roundMad(l.credit),
+              idx
+            );
+          });
+        } else {
+          odEntryId = '';
+        }
+      }
+
+      db.prepare(
+        `INSERT OR REPLACE INTO tax_declarations (
+          id, period_key, year, periodicity, period_index, start_date, end_date,
+          collected_vat, deductible_vat, previous_credit, vat_due, credit_report,
+          status, filed_at, od_entry_id, payload_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM tax_declarations WHERE id = ?), ?), ?)`
+      ).run(
+        declId,
+        report.periodKey,
+        year,
+        periodicity,
+        periodIndex,
+        report.startDate,
+        report.endDate,
+        report.totalCollectedVat,
+        report.totalDeductibleVat,
+        report.previousCredit,
+        report.vatNetDue,
+        report.creditToCarryForward,
+        status,
+        status !== 'draft' ? now : '',
+        odEntryId,
+        JSON.stringify(report),
+        declId,
+        now,
+        now
+      );
+    });
+    tx();
+
+    res.json(buildAccountingWorkspaceResponse());
+  });
+
+  app.delete('/api/accounting/vat/declare/:id', (req: Request, res: Response) => {
+    const existing = db
+      .prepare('SELECT id, od_entry_id FROM tax_declarations WHERE id = ?')
+      .get(req.params.id) as { id: string; od_entry_id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Tax declaration not found' });
+      return;
+    }
+    const tx = db.transaction(() => {
+      if (existing.od_entry_id) {
+        db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(existing.od_entry_id);
+      }
+      db.prepare('DELETE FROM tax_declarations WHERE id = ?').run(existing.id);
+    });
+    tx();
+    res.json(buildAccountingWorkspaceResponse());
   });
 
   if (process.env.NODE_ENV !== 'production') {

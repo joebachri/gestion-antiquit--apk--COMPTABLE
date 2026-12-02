@@ -11,6 +11,7 @@ import {
   Edit3,
   FileSpreadsheet,
   Image as ImageIcon,
+  Landmark,
   LayoutGrid,
   Package,
   Play,
@@ -195,6 +196,7 @@ import { PaymentPortfolioModal } from './components/PaymentPortfolioModal';
 import { ImportProductsExcelModal } from './components/ImportProductsExcelModal';
 import { PurchasesModal } from './components/PurchasesModal';
 import { ExitSlipModal } from './components/ExitSlipModal';
+import { AccountingView } from './components/AccountingView';
 import {
   normalizeScannerConfig,
   playScanTone,
@@ -329,7 +331,9 @@ export default function App() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Module Navigation & Customers / Suppliers / Warehouses / Adjustments / Reports state
-  const [activeTab, setActiveTab] = useState<'home' | 'inventory' | 'customers' | 'suppliers'>('home');
+  const [activeTab, setActiveTab] = useState<
+    'home' | 'inventory' | 'customers' | 'suppliers' | 'accounting'
+  >('home');
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [customerSummary, setCustomerSummary] = useState<CustomerSummary>({
     totalCustomers: 0,
@@ -754,6 +758,8 @@ export default function App() {
     } else if (activeTab === 'customers' && !effectivePermissions.visibleSections.customers) {
       setActiveTab('home');
     } else if (activeTab === 'suppliers' && !effectivePermissions.visibleSections.suppliers) {
+      setActiveTab('home');
+    } else if (activeTab === 'accounting' && !effectivePermissions.visibleSections.accounting) {
       setActiveTab('home');
     }
   }, [activeTab, effectivePermissions.visibleSections]);
@@ -2165,6 +2171,7 @@ export default function App() {
             onOpenCustomers={() => setActiveTab('customers')}
             onOpenSuppliers={() => setActiveTab('suppliers')}
             onOpenPurchases={() => setPurchasesModalOpen(true)}
+            onOpenAccounting={() => setActiveTab('accounting')}
             onOpenAdjustments={() => setAdjustmentsModalOpen(true)}
             onOpenReports={() => openReportsHub({ reportType: 'inventory' })}
             onOpenCalculator={() => setCalculatorOpen(true)}
@@ -2254,6 +2261,27 @@ export default function App() {
                   </span>
                 </div>
               </div>
+            ) : activeTab === 'accounting' ? (
+              <div className="mb-5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('home')}
+                  className="flex min-h-[44px] items-center gap-1.5 rounded-2xl border border-[#DCE7E0] bg-white px-3.5 text-xs font-bold text-[#115E3B] transition-colors hover:bg-[#ECF7F1] whitespace-nowrap shrink-0 dark:border-[#1E3A2D] dark:bg-[#0F2119] dark:text-[#34D399] dark:hover:bg-[#162E23]"
+                >
+                  {lang === 'ar' ? (
+                    <ArrowRight className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <ArrowLeft className="h-4 w-4 shrink-0" />
+                  )}
+                  <LayoutGrid className="h-4 w-4 shrink-0" />
+                  <span>{t.launcherBackHome}</span>
+                </button>
+
+                <div className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[#115E3B] px-4 text-sm font-bold text-white dark:bg-[#10B981] dark:text-[#052E1C]">
+                  <Landmark className="h-4 w-4 shrink-0" />
+                  <span>{t.accountingNavLabel}</span>
+                </div>
+              </div>
             ) : (
               <div className="mb-5 flex flex-wrap items-center gap-2">
                 <button
@@ -2280,7 +2308,19 @@ export default function App() {
               </div>
             )}
 
-        {activeTab === 'customers' ? (
+        {activeTab === 'accounting' ? (
+          <AccountingView
+            lang={lang}
+            currency={settings.currency}
+            settings={settings}
+            customers={customers}
+            suppliers={suppliers}
+            canDeleteRecords={effectivePermissions.canDeleteRecords}
+            onSettingsUpdated={setSettings}
+            onOpenSuppliers={() => setActiveTab('suppliers')}
+            onNotify={showToast}
+          />
+        ) : activeTab === 'customers' ? (
           <CustomersView
             lang={lang}
             currency={settings.currency}
@@ -3021,7 +3061,7 @@ export default function App() {
       </main>
 
       {/* Mobile Sticky Bottom Action Bar (Thumb Zone) */}
-      {activeTab !== 'home' && (
+      {activeTab !== 'home' && activeTab !== 'accounting' && (
       <div
         dir={lang === 'ar' ? 'rtl' : 'ltr'}
         className="pb-safe fixed bottom-0 left-0 right-0 z-30 border-t border-[#DCE7E0] bg-white/95 px-4 pt-2.5 backdrop-blur-md sm:hidden dark:border-[#1E3A2D] dark:bg-[#0A1812]/95"
